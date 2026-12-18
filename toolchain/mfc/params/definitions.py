@@ -403,6 +403,7 @@ CONSTRAINTS = {
     "proj_eta": {"min": 0},
     "proj_cell_tol": {"min": 0},
     "proj_newton_max": {"min": 1},
+    "proj_cons_order": {"choices": [1, 2], "value_labels": {1: "backward Euler", 2: "TR-BDF2"}},
     "proj_lag_corr": {"choices": [0, 1, 2], "value_labels": {0: "off", 1: "mass", 2: "mass and momentum"}},
     "proj_mg_bottom": {"choices": [-1, 1, 2], "value_labels": {-1: "auto", 1: "exact", 2: "V-cycle"}},
     "cfl_target": {"min": 0},
@@ -868,6 +869,7 @@ def _load():
         "proj_mg_cg_ranks",
         "proj_lag_corr",
         "proj_newton_max",
+        "proj_cons_order",
     ]:
         _r(n, INT)
     _r("poly_sigma", REAL, math=r"\f$\sigma_\text{poly}\f$")
@@ -1694,6 +1696,7 @@ _nv(
     "proj_eta",
     "proj_cell_tol",
     "proj_newton_max",
+    "proj_cons_order",
 )
 # post_process reads the `amr` flag (only) to overlay the refined fine blocks on the coarse
 # mesh; the fine-block geometry is recovered from the AMR restart file, not from these params.

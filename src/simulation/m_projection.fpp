@@ -26,7 +26,8 @@ module m_projection
     implicit none
 
     private; public :: s_initialize_projection_module, s_projection_rhs, s_projection_face_props, s_projection_heat, &
-        & s_projection_apply, s_projection_dt_begin, s_finalize_projection_module
+        & s_projection_apply, s_projection_dt_begin, s_finalize_projection_module, s_cons_dirk_begin, s_cons_dirk_base, &
+        & s_cons_dirk_stage, s_cons_dirk_restore
 
     real(wp), allocatable, dimension(:,:,:,:) :: u_face             !< face velocity; index j is the face between cells j and j+1
     real(wp), allocatable, dimension(:,:,:,:) :: u0_face            !< the face velocity that transported the current stage
@@ -63,6 +64,11 @@ module m_projection
     real(wp)                                    :: p_floor  !< floor of p + pi_k in the phase isentropes and moduli
     $:GPU_DECLARE(create='[fq, cf, qb, cw, fq_var, nfq, fq_p, fq_a, ncf, cf_ke, cf_u, cf_au, cf_pu, cf_hu, cf_pf, cf_uh, cf_wl]')
     $:GPU_DECLARE(create='[p_floor]')
+    !> proj_cons TR-BDF2: y_n, the stage base and the stage derivatives (slot 1: F_1, which is F_3 of the step before; slot 2: F_2)
+    real(wp), allocatable, dimension(:,:,:,:)   :: dirk_y, dirk_b
+    real(wp), allocatable, dimension(:,:,:,:,:) :: dirk_f
+    logical                                     :: dirk_started
+    $:GPU_DECLARE(create='[dirk_y, dirk_b, dirk_f]')
     integer, parameter :: cw_fked = 1, cw_anew = 2, cw_b = 3  !< cell scratch: kinetic-energy transport, new alpha, base modulus
     !> Extrapolation (-3) faces with bc_[x,y,z]%pres_out set are pressure outlets: the solve couples them to a ghost at pres_out
     logical, dimension(3)  :: has_pres_out
@@ -641,6 +647,7 @@ contains
         integer, intent(in)                                                                        :: stage
         real(wp)                                                                                   :: tau
         real(wp), dimension(3)                                                                     :: accel
+        logical                                                                                    :: converged
 
         tau = rkc(3)*dt/rkc(4)
 
@@ -650,7 +657,8 @@ contains
                 proj_pcg_iters = 0
                 proj_pcg_res = 0._wp
             end if
-            call s_cons_stage(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, tau)
+            call s_cons_stage(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, tau, converged)
+            if (.not. converged .and. proc_rank == 0) print '(A)', 'proj_cons: pressure iteration not converged'
             return
         end if
 
@@ -1157,6 +1165,13 @@ contains
                    & 1:num_dims))
         @:ALLOCATE(qb(0:m, 0:n, 0:p, 1:sys_size), cw(0:m, 0:n, 0:p, 1:3))
         p_floor = -1._wp
+        if (proj_cons_order == 2) then
+            @:ALLOCATE(dirk_y(0:m, 0:n, 0:p, 1:sys_size), dirk_b(0:m, 0:n, 0:p, 1:sys_size), &
+                       & dirk_f(0:m, 0:n, 0:p, 1:sys_size, 1:2))
+            dirk_f = 0._wp
+            $:GPU_UPDATE(device='[dirk_f]')
+        end if
+        dirk_started = .false.
 
     end subroutine s_cons_initialize
 
@@ -1261,13 +1276,14 @@ contains
     !> Conservative stage: one backward-Euler step of size h from the state in q_cons_vf. Mass and momentum move with the transport
     !! face velocity w, alpha and energy with the implicit face velocity U(p); p is the root of the total-energy balance written as
     !! an EOS defect, found by Picard iterations on the SPD projection operator (multigrid)
-    impure subroutine s_cons_stage(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, h)
+    impure subroutine s_cons_stage(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, h, converged)
 
         type(scalar_field), dimension(sys_size), intent(inout)                                     :: q_cons_vf
         type(integer_field), dimension(1:num_dims,1:2), intent(in)                                 :: bc_type
         real(stp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:,1:), intent(inout) :: pb_in, mv_in
         type(scalar_field), intent(inout)                                                          :: q_T_sf
         real(wp), intent(in)                                                                       :: h
+        logical, intent(out)                                                                       :: converged
         real(wp)                                                                                   :: excess, res
         integer                                                                                    :: it, iters
 
@@ -1284,12 +1300,9 @@ contains
             call s_cons_faces(q_cons_vf, h)
             call s_cons_residual(q_cons_vf, h, excess)
             ! One solve at least: iterate 0 moves mass with the lagged w but alpha with U, which breaks interface equilibrium
-            if (it > 0 .and. excess <= 0._wp) exit
+            converged = it > 0 .and. excess <= 0._wp
+            if (converged .or. it == proj_newton_max) exit
             if (.not. excess == excess) call s_mpi_abort('proj_cons: the pressure iteration produced a NaN')
-            if (it == proj_newton_max) then
-                if (proc_rank == 0) print '(A,I0,A)', 'proj_cons: pressure iteration not converged in ', it, ' solves'
-                exit
-            end if
             call s_projection_conductances()
             call s_mg_set_operator()
             call s_mg_solve(p_sys_rhs, p_guess, iters, res)
@@ -1697,14 +1710,192 @@ contains
 
     end subroutine s_cons_finish
 
+    !> TR-BDF2 (proj_cons_order = 2): keep y_n and, on the first step, F(y_n) from a backward-Euler stage of 1e-3 dt (a full-size
+    !! one would damp an oscillation once by (w dt)^2/2)
+    impure subroutine s_cons_dirk_begin(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf)
+
+        type(scalar_field), dimension(sys_size), intent(inout)                                     :: q_cons_vf
+        type(integer_field), dimension(1:num_dims,1:2), intent(in)                                 :: bc_type
+        real(stp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:,1:), intent(inout) :: pb_in, mv_in
+        type(scalar_field), intent(inout)                                                          :: q_T_sf
+        integer                                                                                    :: i, j, k, l
+        logical                                                                                    :: converged
+
+        proj_pcg_iters = 0
+        proj_pcg_res = 0._wp
+        $:GPU_PARALLEL_LOOP(collapse=4, private='[i, j, k, l]')
+        do i = 1, sys_size
+            do l = 0, p
+                do k = 0, n
+                    do j = 0, m
+                        dirk_y(j, k, l, i) = real(q_cons_vf(i)%sf(j, k, l), wp)
+                    end do
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+        $:GPU_PARALLEL_LOOP(collapse=4, private='[i, j, k, l]')
+        do i = 1, num_dims
+            do l = idwbuff(3)%beg, idwbuff(3)%end
+                do k = idwbuff(2)%beg, idwbuff(2)%end
+                    do j = idwbuff(1)%beg, idwbuff(1)%end
+                        u0_face(j, k, l, i) = u_face(j, k, l, i)
+                    end do
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+        if (.not. dirk_started) then
+            call s_cons_dirk_base(q_cons_vf, 0._wp, 0._wp, 0._wp, 0)
+            call s_cons_dirk_stage(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, 1.e-3_wp*dt, 1, converged)
+            dirk_started = .true.
+        end if
+
+    end subroutine s_cons_dirk_begin
+
+    !> Stage base B = y_n + dt (c1 F_1 + c2 F_2), alpha clipped into (0, 1). q_cons_vf gets the state the stage's face states are
+    !! reconstructed from: B, or with pred > 0 the predictor B + h F_pred for the partial densities and alpha at the velocity and
+    !! pressure of B (a cell whose predictor leaves the admissible set keeps B)
+    subroutine s_cons_dirk_base(q_cons_vf, c1, c2, h, pred)
+
+        type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
+        real(wp), intent(in)                                   :: c1, c2, h
+        integer, intent(in)                                    :: pred
+        real(wp)                                               :: rho, ke, gam, pinf, pres, a, r1, r2
+        integer                                                :: i, j, k, l
+
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, rho, ke, gam, pinf, pres, a, r1, r2]', copyin='[c1, c2, h, pred]')
+        do l = 0, p
+            do k = 0, n
+                do j = 0, m
+                    $:GPU_LOOP(parallelism='[seq]')
+                    do i = 1, sys_size
+                        dirk_b(j, k, l, i) = dirk_y(j, k, l, i) + dt*(c1*dirk_f(j, k, l, i, 1) + c2*dirk_f(j, k, l, i, 2))
+                    end do
+                    a = min(max(dirk_b(j, k, l, eqn_idx%adv%beg), 1.e-12_wp), 1._wp - 1.e-12_wp)
+                    dirk_b(j, k, l, eqn_idx%adv%beg) = a
+                    dirk_b(j, k, l, eqn_idx%adv%beg + 1) = 1._wp - a
+                    $:GPU_LOOP(parallelism='[seq]')
+                    do i = 1, sys_size
+                        q_cons_vf(i)%sf(j, k, l) = real(dirk_b(j, k, l, i), stp)
+                    end do
+                    if (pred > 0) then
+                        rho = max(dirk_b(j, k, l, 1) + dirk_b(j, k, l, 2), sgm_eps)
+                        ke = 0._wp
+                        $:GPU_LOOP(parallelism='[seq]')
+                        do i = eqn_idx%mom%beg, eqn_idx%mom%end
+                            ke = ke + 0.5_wp*dirk_b(j, k, l, i)**2/rho
+                        end do
+                        call s_cons_mix(a, gam, pinf)
+                        pres = (dirk_b(j, k, l, eqn_idx%E) - ke - pinf)/gam
+                        r1 = dirk_b(j, k, l, 1) + h*dirk_f(j, k, l, 1, pred)
+                        r2 = dirk_b(j, k, l, 2) + h*dirk_f(j, k, l, 2, pred)
+                        a = dirk_b(j, k, l, eqn_idx%adv%beg) + h*dirk_f(j, k, l, eqn_idx%adv%beg, pred)
+                        if (r1 >= 0._wp .and. r2 >= 0._wp .and. a > 0._wp .and. a < 1._wp) then
+                            q_cons_vf(1)%sf(j, k, l) = real(r1, stp)
+                            q_cons_vf(2)%sf(j, k, l) = real(r2, stp)
+                            q_cons_vf(eqn_idx%adv%beg)%sf(j, k, l) = real(a, stp)
+                            q_cons_vf(eqn_idx%adv%beg + 1)%sf(j, k, l) = real(1._wp - a, stp)
+                            ke = ke*(r1 + r2)/rho
+                            $:GPU_LOOP(parallelism='[seq]')
+                            do i = eqn_idx%mom%beg, eqn_idx%mom%end
+                                q_cons_vf(i)%sf(j, k, l) = real(dirk_b(j, k, l, i)*(r1 + r2)/rho, stp)
+                            end do
+                            call s_cons_mix(a, gam, pinf)
+                            q_cons_vf(eqn_idx%E)%sf(j, k, l) = real(gam*pres + pinf + ke, stp)
+                        end if
+                    end if
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+
+    end subroutine s_cons_dirk_base
+
+    !> One implicit stage from the base B: a backward-Euler step of size h, then its derivative F_slot = (Y - B)/h
+    impure subroutine s_cons_dirk_stage(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, h, slot, converged)
+
+        type(scalar_field), dimension(sys_size), intent(inout)                                     :: q_cons_vf
+        type(integer_field), dimension(1:num_dims,1:2), intent(in)                                 :: bc_type
+        real(stp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:,1:), intent(inout) :: pb_in, mv_in
+        type(scalar_field), intent(inout)                                                          :: q_T_sf
+        real(wp), intent(in)                                                                       :: h
+        integer, intent(in)                                                                        :: slot
+        logical, intent(out)                                                                       :: converged
+        integer                                                                                    :: i, j, k, l
+
+        $:GPU_PARALLEL_LOOP(collapse=4, private='[i, j, k, l]')
+        do i = 1, sys_size
+            do l = 0, p
+                do k = 0, n
+                    do j = 0, m
+                        q_cons_vf(i)%sf(j, k, l) = real(dirk_b(j, k, l, i), stp)
+                    end do
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+        call s_populate_variables_buffers(bc_type, q_cons_vf, pb_in, mv_in, q_T_sf)
+        call s_cons_stage(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, h, converged)
+
+        $:GPU_PARALLEL_LOOP(collapse=4, private='[i, j, k, l]', copyin='[h, slot]')
+        do i = 1, sys_size
+            do l = 0, p
+                do k = 0, n
+                    do j = 0, m
+                        dirk_f(j, k, l, i, slot) = (real(q_cons_vf(i)%sf(j, k, l), wp) - dirk_b(j, k, l, i))/h
+                    end do
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+
+    end subroutine s_cons_dirk_stage
+
+    !> Back to y_n and the face velocity of the step's start, to retake the step
+    subroutine s_cons_dirk_restore(q_cons_vf)
+
+        type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
+        integer                                                :: i, j, k, l
+
+        $:GPU_PARALLEL_LOOP(collapse=4, private='[i, j, k, l]')
+        do i = 1, sys_size
+            do l = 0, p
+                do k = 0, n
+                    do j = 0, m
+                        q_cons_vf(i)%sf(j, k, l) = real(dirk_y(j, k, l, i), stp)
+                    end do
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+        $:GPU_PARALLEL_LOOP(collapse=4, private='[i, j, k, l]')
+        do i = 1, num_dims
+            do l = idwbuff(3)%beg, idwbuff(3)%end
+                do k = idwbuff(2)%beg, idwbuff(2)%end
+                    do j = idwbuff(1)%beg, idwbuff(1)%end
+                        u_face(j, k, l, i) = u0_face(j, k, l, i)
+                    end do
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+
+    end subroutine s_cons_dirk_restore
+
     !> Deallocates the projection's arrays and the multigrid
     impure subroutine s_finalize_projection_module()
 
+        if (proj_cons .and. proj_cons_order == 2 .and. proc_rank == 0) print '(A,I0)', &
+            & 'proj_cons: TR-BDF2 steps retaken with backward Euler: ', proj_cons_fallbacks
         $:GPU_EXIT_DATA(detach='[p_solved_sf(1)%sf]')
         @:DEALLOCATE(u_face, u0_face, divu_face, p_rate, p_stage, p_step0, face_flux, rhostar, p_sys_rhs, p_guess)
         @:DEALLOCATE(p_solved, curv, grad_alpha, bc_face_x, bc_face_y, bc_face_z)
         if (proj_cons) then
             @:DEALLOCATE(fq, cf, qb, cw, fq_var)
+            if (proj_cons_order == 2) then
+                @:DEALLOCATE(dirk_y, dirk_b, dirk_f)
+            end if
         end if
         call s_finalize_multigrid_module()
 

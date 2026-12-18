@@ -225,6 +225,7 @@ DESCRIPTIONS = {
     "proj_eta": "proj_cons: a cell converges when its EOS defect is below proj_eta times its pressure change in the step",
     "proj_cell_tol": "proj_cons: relative floor of the cell-wise convergence test, on |p| + Pi/Gamma",
     "proj_newton_max": "proj_cons: most pressure solves per stage",
+    "proj_cons_order": "proj_cons time stepping: 1 backward Euler, 2 TR-BDF2 (second order, L-stable)",
     "proj_woods_modulus": "Six-equation model under the projection: solve with Wood's (relaxed) modulus instead of the frozen sum(alpha_k K_k)",
     "proj_max_acfl": "Cap on the CFL-derived projection time step, as a multiple of the explicit acoustic one (0: no cap)",
     "down_sample": "Enable output downsampling",
