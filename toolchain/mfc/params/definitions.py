@@ -400,6 +400,9 @@ CONSTRAINTS = {
     "proj_mg_k_ranks": {"min": 1},
     "proj_mg_cg_ranks": {"min": 1},
     "proj_mg_trunc": {"min": 0},
+    "proj_eta": {"min": 0},
+    "proj_cell_tol": {"min": 0},
+    "proj_newton_max": {"min": 1},
     "proj_lag_corr": {"choices": [0, 1, 2], "value_labels": {0: "off", 1: "mass", 2: "mass and momentum"}},
     "proj_mg_bottom": {"choices": [-1, 1, 2], "value_labels": {-1: "auto", 1: "exact", 2: "V-cycle"}},
     "cfl_target": {"min": 0},
@@ -864,6 +867,7 @@ def _load():
         "proj_mg_bottom",
         "proj_mg_cg_ranks",
         "proj_lag_corr",
+        "proj_newton_max",
     ]:
         _r(n, INT)
     _r("poly_sigma", REAL, math=r"\f$\sigma_\text{poly}\f$")
@@ -871,6 +875,8 @@ def _load():
     _r("ptgalpha_eps", REAL, math=r"\f$\varepsilon_\alpha\f$")
     _r("pi_fac", REAL, math=r"\f$\pi\text{-factor}\f$")
     _r("proj_tol", REAL)
+    _r("proj_eta", REAL)
+    _r("proj_cell_tol", REAL)
     _r("proj_max_acfl", REAL)
     _r("proj_mg_omega", REAL)
     _r("proj_mg_trunc", REAL)
@@ -897,6 +903,7 @@ def _load():
         "igr",
         "proj_method",
         "proj_woods_modulus",
+        "proj_cons",
         "down_sample",
         "old_grid",
         "old_ic",
@@ -1683,6 +1690,10 @@ _nv(
     "proj_mg_trunc",
     "proj_lag_corr",
     "proj_woods_modulus",
+    "proj_cons",
+    "proj_eta",
+    "proj_cell_tol",
+    "proj_newton_max",
 )
 # post_process reads the `amr` flag (only) to overlay the refined fine blocks on the coarse
 # mesh; the fine-block geometry is recovered from the AMR restart file, not from these params.

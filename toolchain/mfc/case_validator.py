@@ -310,6 +310,16 @@ PHYSICS_DOCS = {
             "surface_tension_model = 2, a balanced-force CSF on faces."
         ),
     },
+    "check_projection_cons": {
+        "title": "Conservative All-Mach Projection",
+        "category": "Feature Compatibility",
+        "explanation": (
+            "proj_cons transports the total energy and finds the pressure as the root of the energy balance. Its first version takes "
+            "two stiffened gases without an energy constant (qv), the five-equation model (model_eqns = 2) and one implicit stage "
+            "(time_stepper = 1). Viscosity, surface tension, heat conduction, body forces, Dirichlet (-17) boundaries, pressure outlets "
+            "and boundary patches are not yet supported."
+        ),
+    },
     "check_non_newtonian": {
         "title": "Non-Newtonian (Herschel-Bulkley) Viscosity",
         "category": "Feature Compatibility",
@@ -2299,7 +2309,10 @@ class CaseValidator:
         """Checks all-Mach pressure projection constraints"""
         if self.get("proj_method", "F") != "T":
             self.prohibit(self.get("proj_woods_modulus", "F") == "T", "proj_woods_modulus requires proj_method")
+            self.prohibit(self.get("proj_cons", "F") == "T", "proj_cons requires proj_method")
             return
+        if self.get("proj_cons", "F") == "T":
+            self.check_projection_cons()
 
         omega = self.get("proj_mg_omega")
         self.prohibit(omega is not None and not 0 < omega < 2, "proj_mg_omega must be in (0, 2) for the preconditioner to stay SPD")
@@ -2347,6 +2360,22 @@ class CaseValidator:
         for i in range(1, (self.get("num_bc_patches", 0) or 0) + 1):
             bc = self.get(f"patch_bc({i})%type")
             self.prohibit(bc is not None and bc not in [-2, -3, -15, -16, -17], f"proj_method does not support patch_bc({i})%type = {bc}")
+
+    def check_projection_cons(self):
+        """Checks the conservative projection (proj_cons), first version: two stiffened gases, five equations, backward Euler"""
+        self.prohibit(self.get("model_eqns") != 2, "proj_cons requires model_eqns = 2")
+        self.prohibit(self.get("num_fluids") != 2, "proj_cons requires num_fluids = 2")
+        self.prohibit((self.get("time_stepper") or 3) != 1, "proj_cons requires time_stepper = 1 (one implicit stage)")
+        for flag in ["viscous", "surface_tension", "heat_conduction"]:
+            self.prohibit(self.get(flag, "F") == "T", f"proj_cons does not support {flag} = T")
+        for d in "xyz":
+            self.prohibit(self.get(f"bf_{d}", "F") == "T", "proj_cons does not support body forces")
+            self.prohibit(self.get(f"bc_{d}%pres_out") is not None, "proj_cons does not support pressure outlets")
+            for e in ["beg", "end"]:
+                self.prohibit(self.get(f"bc_{d}%{e}") == -17, "proj_cons does not support Dirichlet (-17) boundaries")
+        for i in (1, 2):
+            self.prohibit((self.get(f"fluid_pp({i})%qv") or 0) != 0, "proj_cons does not support an energy constant qv")
+        self.prohibit((self.get("num_bc_patches") or 0) > 0, "proj_cons does not support boundary patches")
 
     def check_igr_simulation(self):
         """Checks IGR constraints specific to simulation"""

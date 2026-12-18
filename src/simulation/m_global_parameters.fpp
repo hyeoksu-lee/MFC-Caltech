@@ -567,6 +567,10 @@ contains
         proj_mg_trunc = 1._wp
         proj_lag_corr = 1
         proj_woods_modulus = .false.
+        proj_cons = .false.
+        proj_eta = 1.e-2_wp
+        proj_cell_tol = 1.e-6_wp
+        proj_newton_max = 15
 
         #:if not MFC_CASE_OPTIMIZATION
             mapped_weno = .false.

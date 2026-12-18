@@ -701,6 +701,10 @@ See @ref equations "Equations" for the mathematical models these parameters cont
 | `proj_lag_corr`            | Integer | Stage-lag correction: [0] off [1] partial densities and volume fractions [2] also momentum (default 1) |
 | `proj_woods_modulus`       | Logical | Six-equation model: solve with Wood's modulus instead of the frozen one (default F) |
 | `proj_max_acfl`            | Real    | Cap on the projection time step, as a multiple of the explicit acoustic one (default 0: no cap) |
+| `proj_cons`                | Logical | Conservative projection: total energy transported, pressure from the energy balance (default F) |
+| `proj_eta`                 | Real    | `proj_cons`: EOS defect allowed per cell, relative to its pressure change in the step (default 1e-2) |
+| `proj_cell_tol`            | Real    | `proj_cons`: floor of that test, relative to \f$\vert p\vert + \Pi_\infty/\Gamma\f$ (default 1e-6) |
+| `proj_newton_max`          | Integer | `proj_cons`: most pressure solves per stage (default 15) |
 
 - \* Options that work only with `model_eqns = 2`.
 - \f$^\dagger\f$ Options that work only with ``cyl_coord = 'F'``.
@@ -858,6 +862,9 @@ It must lie in (0, 2) for the preconditioner to stay symmetric positive definite
   - `2`: also momentum.
 
 - `proj_woods_modulus` uses the Wood's modulus rather than the frozen modulus sum(alpha_k K_k).
+
+- `proj_cons` transports the total energy instead of rebuilding it from the solved pressure. Mass and momentum move with the face velocity, the volume fraction and the energy with the implicit face velocity of the pressure iterate, and the pressure is the root of the total-energy balance written as an EOS defect. Each stage solves for it with Picard iterations on the projection operator. The volume fraction follows each phase's isentrope (Kapila model), so it stays in (0, 1) at any step, and pressure and velocity equilibrium across an interface hold for any time step. Its first version takes two stiffened gases, `model_eqns = 2` and `time_stepper = 1`, with no viscosity, surface tension, body force, Dirichlet boundary or pressure outlet.
+  - A cell converges when its EOS defect is at most `proj_eta` times its pressure change in the stage plus `proj_cell_tol` times \f$|p| + \Pi_\infty/\Gamma\f$. A stage takes at least one solve and at most `proj_newton_max`.
 
 - `proj_max_acfl` caps the projection time step, with `cfl_adap_dt` or `cfl_const_dt`, at this multiple of the explicit acoustic one. With the default, 0, only the advective limit applies, so these modes need a positive value or a body force to bound `dt` for fluid at rest. With `cfl_adap_dt` the first step is acoustic-limited and `dt` then grows by at most `ramp_ratio` per step (1.1 when `ramp_ratio` is unset).
 
