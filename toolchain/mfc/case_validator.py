@@ -2312,6 +2312,7 @@ class CaseValidator:
 
     def check_projection_simulation(self):
         """Checks all-Mach pressure projection constraints"""
+        self.prohibit((self.get("proj_shock_jump") or 0) > 0 and self.get("proj_cons", "F") != "T", "proj_shock_jump requires proj_cons")
         if self.get("proj_method", "F") != "T":
             self.prohibit(self.get("proj_woods_modulus", "F") == "T", "proj_woods_modulus requires proj_method")
             self.prohibit(self.get("proj_cons", "F") == "T", "proj_cons requires proj_method")

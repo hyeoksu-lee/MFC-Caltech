@@ -342,7 +342,7 @@ contains
 
         ! The conservative stage forms every flux itself, from these face states
         if (proj_cons) then
-            call s_cons_store_faces(id, qL_prim_rs_vf, qR_prim_rs_vf)
+            call s_cons_store_faces(id, qL_prim_rs_vf, qR_prim_rs_vf, q_prim_vf)
             if (id == 1 .and. well_balanced_st) call s_cons_capillary_jumps(q_prim_vf)
             return
         end if
@@ -1175,11 +1175,13 @@ contains
     end subroutine s_cons_initialize
 
     !> Keep the face states of direction id; the face between cells j and j+1 has its left state in qL(j), right in qR(j+1)
-    subroutine s_cons_store_faces(id, qL_prim_rs_vf, qR_prim_rs_vf)
+    subroutine s_cons_store_faces(id, qL_prim_rs_vf, qR_prim_rs_vf, q_prim_vf)
 
         integer, intent(in)                                                                 :: id
         real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qL_prim_rs_vf, qR_prim_rs_vf
-        integer                                                                             :: i, j, k, l
+        type(scalar_field), dimension(sys_size), intent(in)                                 :: q_prim_vf
+        real(wp)                                                                            :: jump
+        integer                                                                             :: i, j, k, l, o
 
         #:for NORM_DIR, STENCIL_VAR, COORDS in &
                 [(1, 'j', '{STENCIL_IDX}, k, l'), &
@@ -1188,14 +1190,28 @@ contains
             #:set SV = STENCIL_VAR
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
             if (id == ${NORM_DIR}$) then
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l]')
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, o, jump]')
                 do l = face_bounds(3, ${NORM_DIR}$)%beg, face_bounds(3, ${NORM_DIR}$)%end
                     do k = face_bounds(2, ${NORM_DIR}$)%beg, face_bounds(2, ${NORM_DIR}$)%end
                         do j = face_bounds(1, ${NORM_DIR}$)%beg, face_bounds(1, ${NORM_DIR}$)%end
+                            ! Shock sensor: the largest relative pressure jump of the three cell pairs about the face
+                            jump = 0._wp
+                            if (proj_shock_jump > 0._wp) then
+                                $:GPU_LOOP(parallelism='[seq]')
+                                do o = -1, 1
+                                    jump = max(jump, f_cons_pjump(real(q_prim_vf(eqn_idx%E)%sf(${SF(' + o')}$), wp), &
+                                               & real(q_prim_vf(eqn_idx%E)%sf(${SF(' + o + 1')}$), wp)))
+                                end do
+                            end if
                             $:GPU_LOOP(parallelism='[seq]')
                             do i = 1, nfq
-                                fq(j, k, l, i, 1, ${NORM_DIR}$) = qL_prim_rs_vf(j, k, l, fq_var(i))
-                                fq(j, k, l, i, 2, ${NORM_DIR}$) = qR_prim_rs_vf(${SF(' + 1')}$, fq_var(i))
+                                if (jump > proj_shock_jump .and. proj_shock_jump > 0._wp) then
+                                    fq(j, k, l, i, 1, ${NORM_DIR}$) = real(q_prim_vf(fq_var(i))%sf(j, k, l), wp)
+                                    fq(j, k, l, i, 2, ${NORM_DIR}$) = real(q_prim_vf(fq_var(i))%sf(${SF(' + 1')}$), wp)
+                                else
+                                    fq(j, k, l, i, 1, ${NORM_DIR}$) = qL_prim_rs_vf(j, k, l, fq_var(i))
+                                    fq(j, k, l, i, 2, ${NORM_DIR}$) = qR_prim_rs_vf(${SF(' + 1')}$, fq_var(i))
+                                end if
                             end do
                         end do
                     end do
@@ -1205,6 +1221,18 @@ contains
         #:endfor
 
     end subroutine s_cons_store_faces
+
+    !> Relative pressure jump between two cells, |p_b - p_a| over the smaller |p|
+    pure function f_cons_pjump(pa, pb) result(jump)
+
+        $:GPU_ROUTINE(function_name='f_cons_pjump', parallelism='[seq]', cray_inline=True)
+
+        real(wp), intent(in) :: pa, pb
+        real(wp)             :: jump
+
+        jump = abs(pb - pa)/max(min(abs(pa), abs(pb)), sgm_eps)
+
+    end function f_cons_pjump
 
     !> Mixture Gamma and Pi of the two-fluid stiffened gas at volume fraction a (of fluid 1)
     pure subroutine s_cons_mix(a, gam, pinf)
