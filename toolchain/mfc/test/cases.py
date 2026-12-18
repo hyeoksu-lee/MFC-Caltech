@@ -1508,6 +1508,13 @@ def list_cases() -> typing.List[TestCaseBuilder]:
         }
         cases.append(define_case_d(stack, "model_eqns=3", six, override_tol=1e-12, override_tol_single=3e-3))
         cases.append(define_case_d(stack, ["model_eqns=3", "proj_woods_modulus=T"], {**six, "proj_woods_modulus": "T"}))
+        # Conservative projection: TR-BDF2 (default) and backward Euler, tight per-cell convergence
+        cons = {"proj_cons": "T", "time_stepper": 1, "proj_eta": 1e-8, "proj_cell_tol": 1e-12}
+        cases.append(define_case_d(stack, "proj_cons=T", cons))
+        cases.append(define_case_d(stack, ["proj_cons=T", "proj_cons_order=1"], {**cons, "proj_cons_order": 1}))
+        cases.append(define_case_d(stack, ["proj_cons=T", "Walls"], {**cons, **get_bc_mods(-2, dim_info)}))
+        if len(dim_info[0]) > 1:
+            cases.append(define_case_d(stack, ["proj_cons=T", "weno_mix_muscl=T"], {**cons, **SHARP_IC, "weno_mix_muscl": "T", "mp_weno": "T"}))
         # Small enough for the explicit diffusion limit at the base dt
         conduction = {"fluid_pp(1)%k_therm": 1.0e-4, "fluid_pp(1)%cv": 1.0, "fluid_pp(2)%k_therm": 4.0e-4, "fluid_pp(2)%cv": 1.0}
         cases.append(define_case_d(stack, "Conduction", conduction))

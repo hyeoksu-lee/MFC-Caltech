@@ -730,8 +730,7 @@ contains
             call s_cons_dirk_base(q_cons_ts(1)%vf, merge(d, w, s == 2), merge(0._wp, w, s == 2), d*dt, s - 1)
             call s_compute_rhs(q_cons_ts(1)%vf, q_T_sf, q_prim_vf, bc_type, rhs_vf, pb_ts(1)%sf, rhs_pb, mv_ts(1)%sf, rhs_mv, &
                                & t_step, 1)
-            call s_cons_dirk_stage(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, d*dt, merge(2, 1, s == 2), &
-                                   & converged)
+            call s_cons_dirk_stage(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, d*dt, merge(2, 1, s == 2), converged)
             if (.not. converged) exit
         end do
         if (converged) return

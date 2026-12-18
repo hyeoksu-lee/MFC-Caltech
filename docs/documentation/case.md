@@ -644,6 +644,7 @@ See @ref equations "Equations" for the mathematical models these parameters cont
 | `teno_CT`                  | Real    | TENO threshold for smoothness detection |
 | `null_weights`             | Logical | Null WENO weights at boundaries |
 | `mp_weno`                  | Logical | Monotonicity preserving WENO |
+| `weno_mix_muscl`           | Logical | Two fluids: van Leer MUSCL for \f$\alpha\f$ and partial densities next to mixture cells |
 | `muscl_order`              | Integer | MUSCL order [1,2] |
 | `muscl_lim`                | Integer | MUSCL Slope Limiter: [1] minmod; [2] monotonized central; [3] Van Albada; [4] Van Leer; [5] SUPERBEE |
 | `muscl_char`               | Logical | Limit the slopes of pressure, normal velocity and partial densities in characteristic variables (default F) |
@@ -864,9 +865,11 @@ It must lie in (0, 2) for the preconditioner to stay symmetric positive definite
 
 - `proj_woods_modulus` uses the Wood's modulus rather than the frozen modulus sum(alpha_k K_k).
 
-- `proj_cons` transports the total energy instead of rebuilding it from the solved pressure. Mass and momentum move with the face velocity, the volume fraction and the energy with the implicit face velocity of the pressure iterate, and the pressure is the root of the total-energy balance written as an EOS defect. Each stage solves for it with Picard iterations on the projection operator. The volume fraction follows each phase's isentrope (Kapila model), so it stays in (0, 1) at any step, and pressure and velocity equilibrium across an interface hold for any time step. Its first version takes two stiffened gases, `model_eqns = 2` and `time_stepper = 1`, with no viscosity, surface tension, body force, Dirichlet boundary or pressure outlet.
+- `proj_cons` transports the total energy instead of rebuilding it from the solved pressure. Mass and momentum move with the face velocity, the volume fraction and the energy with the implicit face velocity of the pressure iterate, and the pressure is the root of the total-energy balance written as an EOS defect. Each stage solves for it with Picard iterations on the projection operator. The volume fraction follows each phase's isentrope (Kapila model), so it stays in (0, 1) at any step, and pressure and velocity equilibrium across an interface hold for any time step. Its first version takes two stiffened gases, `model_eqns = 2` and `time_stepper = 1`, with no viscosity, surface tension, body force or Dirichlet boundary.
   - `proj_cons_order = 2` (default) takes TR-BDF2 steps: an L-stable, stiffly accurate, second-order ESDIRK of two implicit stages, each a backward-Euler step of the projection from its base. The first step computes the derivative of the initial state with a backward-Euler step of 1e-3 dt. `1` takes one backward-Euler step.
   - A cell converges when its EOS defect is at most `proj_eta` times its pressure change in the stage plus `proj_cell_tol` times \f$|p| + \Pi_\infty/\Gamma\f$. A stage takes at least one solve and at most `proj_newton_max`.
+
+- `weno_mix_muscl` keeps WENO in the pure phases but reconstructs the volume fraction and the partial densities (as \f$\alpha\f$ times the reconstructed phase density) with van Leer MUSCL at faces next to a mixture cell (\f$\epsilon \le \alpha_1 \le 1 - \epsilon\f$, with \f$\epsilon\f$ = `ic_eps`). WENO there can drive a trace phase's mass negative in a collapsing bubble. With `proj_cons`, use WENO-JS (no `mapped_weno`, `wenoz` or `teno`) with `mp_weno`: the one-step transport of the velocity makes the other weights grow noise.
 
 - `proj_max_acfl` caps the projection time step, with `cfl_adap_dt` or `cfl_const_dt`, at this multiple of the explicit acoustic one. With the default, 0, only the advective limit applies, so these modes need a positive value or a body force to bound `dt` for fluid at rest. With `cfl_adap_dt` the first step is acoustic-limited and `dt` then grows by at most `ramp_ratio` per step (1.1 when `ramp_ratio` is unset).
 

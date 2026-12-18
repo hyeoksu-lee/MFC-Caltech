@@ -313,8 +313,8 @@ module m_global_parameters
     $:GPU_DECLARE(create='[t_rhs, pb_ts, mv_ts]')
     $:GPU_DECLARE(create='[amr_npb, amr_nst]')
 
-    integer  :: proj_pcg_iters = 0    !< Pressure-solve iterations of the last time step, summed over its stages
-    real(wp) :: proj_pcg_res = 0._wp  !< Largest final pressure-solve residual of the last time step, relative to its initial one
+    integer  :: proj_pcg_iters = 0       !< Pressure-solve iterations of the last time step, summed over its stages
+    real(wp) :: proj_pcg_res = 0._wp     !< Largest final pressure-solve residual of the last time step, relative to its initial one
     integer  :: proj_cons_fallbacks = 0  !< proj_cons TR-BDF2 steps retaken with backward Euler, over the run
 
     !> @name lagrangian subgrid bubble parameters
@@ -573,6 +573,7 @@ contains
         proj_cell_tol = 1.e-6_wp
         proj_newton_max = 15
         proj_cons_order = 2
+        weno_mix_muscl = .false.
 
         #:if not MFC_CASE_OPTIMIZATION
             mapped_weno = .false.

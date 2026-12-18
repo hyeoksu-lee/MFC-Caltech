@@ -906,6 +906,7 @@ def _load():
         "proj_method",
         "proj_woods_modulus",
         "proj_cons",
+        "weno_mix_muscl",
         "down_sample",
         "old_grid",
         "old_ic",
@@ -1697,6 +1698,7 @@ _nv(
     "proj_cell_tol",
     "proj_newton_max",
     "proj_cons_order",
+    "weno_mix_muscl",
 )
 # post_process reads the `amr` flag (only) to overlay the refined fine blocks on the coarse
 # mesh; the fine-block geometry is recovered from the AMR restart file, not from these params.

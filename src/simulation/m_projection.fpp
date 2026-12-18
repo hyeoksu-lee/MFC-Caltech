@@ -1166,8 +1166,7 @@ contains
         @:ALLOCATE(qb(0:m, 0:n, 0:p, 1:sys_size), cw(0:m, 0:n, 0:p, 1:3))
         p_floor = -1._wp
         if (proj_cons_order == 2) then
-            @:ALLOCATE(dirk_y(0:m, 0:n, 0:p, 1:sys_size), dirk_b(0:m, 0:n, 0:p, 1:sys_size), &
-                       & dirk_f(0:m, 0:n, 0:p, 1:sys_size, 1:2))
+            @:ALLOCATE(dirk_y(0:m, 0:n, 0:p, 1:sys_size), dirk_b(0:m, 0:n, 0:p, 1:sys_size), dirk_f(0:m, 0:n, 0:p, 1:sys_size, 1:2))
             dirk_f = 0._wp
             $:GPU_UPDATE(device='[dirk_f]')
         end if
@@ -1293,6 +1292,7 @@ contains
         end if
         call s_cons_base(q_cons_vf)
         call s_populate_scalar_buffers(bc_type, p_solved_sf)
+        if (any(has_pres_out)) call s_pout_ghosts()
 
         do it = 0, proj_newton_max
             call s_cons_transport(q_cons_vf, h)
@@ -1640,6 +1640,8 @@ contains
         end do
         $:END_GPU_PARALLEL_LOOP()
         call s_populate_scalar_buffers(bc_type, p_solved_sf)
+        ! A pressure outlet's ghost holds pres_out, so its correction dp is zero there and adds nothing to the right-hand side
+        if (any(has_pres_out)) call s_pout_ghosts()
 
         #:for NORM_DIR, XYZ, STENCIL_VAR, COORDS in &
                 [(1, 'x', 'j', '{STENCIL_IDX}, k, l'), &

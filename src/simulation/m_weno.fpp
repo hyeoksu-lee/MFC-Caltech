@@ -1602,7 +1602,93 @@ contains
             call nvtxEndRange()
         end if
 
+        if (weno_mix_muscl .and. v_size >= eqn_idx%adv%end) call s_weno_mix_muscl(vL_rs_vf_x, vR_rs_vf_x, weno_dir)
+
     end subroutine s_weno
+
+    !> Two-fluid interface switch: at faces within one cell of a mixture cell (ic_eps <= alpha_1 <= 1 - ic_eps), van Leer MUSCL for
+    !! alpha and the partial densities, the latter as alpha times the phase density, both reconstructed. WENO there drives a trace
+    !! phase's mass negative. A face is switched when any of the four cells about it is a mixture cell, the same test on both sides
+    subroutine s_weno_mix_muscl(vL_rs_vf_x, vR_rs_vf_x, weno_dir)
+
+        real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(inout) :: vL_rs_vf_x, vR_rs_vf_x
+        integer, intent(in)                                                                    :: weno_dir
+        real(wp), dimension(-2:2)                                                              :: a
+        real(wp)                                                                               :: s_a, a_f, r_c, s_r
+        logical                                                                                :: mix_lo, mix_hi
+        integer                                                                                :: i, j, k, l, side
+
+        #:for WENO_DIR, COORDS in [(1, '{S}, k, l'), (2, 'j, {S}, l'), (3, 'j, k, {S}')]
+            #:set SF = lambda offs: COORDS.format(S = ('j', 'k', 'l')[WENO_DIR - 1] + offs)
+            if (weno_dir == ${WENO_DIR}$) then
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, side, a, s_a, a_f, r_c, s_r, mix_lo, mix_hi]')
+                do l = is3_weno%beg, is3_weno%end
+                    do k = is2_weno%beg, is2_weno%end
+                        do j = is1_weno%beg, is1_weno%end
+                            #:for Q in [-2, -1, 0, 1, 2]
+                                a(${Q}$) = v_rs_weno(${SF(' + (' + str(Q) + ')')}$, eqn_idx%adv%beg)
+                            #:endfor
+                            mix_lo = any(a(-2:1) >= ic_eps .and. a(-2:1) <= 1._wp - ic_eps)
+                            mix_hi = any(a(-1:2) >= ic_eps .and. a(-1:2) <= 1._wp - ic_eps)
+                            if (mix_lo .or. mix_hi) then
+                                s_a = f_van_leer(a(0) - a(-1), a(1) - a(0))
+                                $:GPU_LOOP(parallelism='[seq]')
+                                do side = -1, 1, 2
+                                    if ((side == -1 .and. mix_lo) .or. (side == 1 .and. mix_hi)) then
+                                        a_f = min(max(a(0) + 0.5_wp*side*s_a, 0._wp), 1._wp)
+                                        $:GPU_LOOP(parallelism='[seq]')
+                                        do i = 1, 2
+                                            r_c = v_rs_weno(${SF('')}$, i)/f_phase_alpha(a(0), i)
+                                            s_r = f_van_leer(r_c - v_rs_weno(${SF(' - 1')}$, i)/f_phase_alpha(a(-1), i), &
+                                                             & v_rs_weno(${SF(' + 1')}$, i)/f_phase_alpha(a(1), i) - r_c)
+                                            if (side == -1) then
+                                                vL_rs_vf_x(j, k, l, i) = f_phase_alpha(a_f, i)*max(r_c - 0.5_wp*s_r, 0._wp)
+                                            else
+                                                vR_rs_vf_x(j, k, l, i) = f_phase_alpha(a_f, i)*max(r_c + 0.5_wp*s_r, 0._wp)
+                                            end if
+                                        end do
+                                        if (side == -1) then
+                                            vL_rs_vf_x(j, k, l, eqn_idx%adv%beg) = a_f
+                                            vL_rs_vf_x(j, k, l, eqn_idx%adv%end) = 1._wp - a_f
+                                        else
+                                            vR_rs_vf_x(j, k, l, eqn_idx%adv%beg) = a_f
+                                            vR_rs_vf_x(j, k, l, eqn_idx%adv%end) = 1._wp - a_f
+                                        end if
+                                    end if
+                                end do
+                            end if
+                        end do
+                    end do
+                end do
+                $:END_GPU_PARALLEL_LOOP()
+            end if
+        #:endfor
+
+    end subroutine s_weno_mix_muscl
+
+    !> Volume fraction of phase i (1 or 2) from alpha_1, floored to keep the phase density finite
+    pure function f_phase_alpha(a1, i) result(a)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+        real(wp), intent(in) :: a1
+        integer, intent(in)  :: i
+        real(wp)             :: a
+
+        a = max(merge(a1, 1._wp - a1, i == 1), sgm_eps)
+
+    end function f_phase_alpha
+
+    !> Van Leer limited slope
+    pure function f_van_leer(d_lo, d_hi) result(slope)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+        real(wp), intent(in) :: d_lo, d_hi
+        real(wp)             :: slope
+
+        slope = 0._wp
+        if (d_lo*d_hi > 0._wp) slope = 2._wp*d_lo*d_hi/(d_lo + d_hi)
+
+    end function f_van_leer
 
     !> Enforce monotonicity-preserving bounds on the WENO reconstruction
     subroutine s_preserve_monotonicity(v_rs_ws, vL_rs_vf, vR_rs_vf, weno_dir)

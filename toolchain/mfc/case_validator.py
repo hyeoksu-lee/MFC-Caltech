@@ -316,7 +316,7 @@ PHYSICS_DOCS = {
         "explanation": (
             "proj_cons transports the total energy and finds the pressure as the root of the energy balance. Its first version takes "
             "two stiffened gases without an energy constant (qv), the five-equation model (model_eqns = 2) and one implicit stage "
-            "(time_stepper = 1). Viscosity, surface tension, heat conduction, body forces, Dirichlet (-17) boundaries, pressure outlets "
+            "(time_stepper = 1). Viscosity, surface tension, heat conduction, body forces, Dirichlet (-17) boundaries "
             "and boundary patches are not yet supported."
         ),
     },
@@ -1888,6 +1888,10 @@ class CaseValidator:
 
     def check_weno_simulation(self):
         """Checks WENO-specific constraints for simulation"""
+        if self.get("weno_mix_muscl", "F") == "T":
+            self.prohibit(self._get_recon_type() != 1, "weno_mix_muscl requires WENO reconstruction (recon_type = 1)")
+            self.prohibit(self.get("num_fluids") != 2 or self.get("model_eqns") != 2, "weno_mix_muscl requires two fluids and model_eqns = 2")
+            self.prohibit((self.get("int_comp") or 0) > 0, "weno_mix_muscl and int_comp both rewrite the interface face values")
         if self._get_recon_type() != 1:
             return
 
@@ -2370,7 +2374,6 @@ class CaseValidator:
             self.prohibit(self.get(flag, "F") == "T", f"proj_cons does not support {flag} = T")
         for d in "xyz":
             self.prohibit(self.get(f"bf_{d}", "F") == "T", "proj_cons does not support body forces")
-            self.prohibit(self.get(f"bc_{d}%pres_out") is not None, "proj_cons does not support pressure outlets")
             for e in ["beg", "end"]:
                 self.prohibit(self.get(f"bc_{d}%{e}") == -17, "proj_cons does not support Dirichlet (-17) boundaries")
         for i in (1, 2):
