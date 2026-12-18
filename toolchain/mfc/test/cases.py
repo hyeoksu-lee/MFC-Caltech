@@ -1515,6 +1515,7 @@ def list_cases() -> typing.List[TestCaseBuilder]:
         cases.append(define_case_d(stack, ["proj_cons=T", "Walls"], {**cons, **get_bc_mods(-2, dim_info)}))
         if len(dim_info[0]) > 1:
             cases.append(define_case_d(stack, ["proj_cons=T", "weno_mix_muscl=T"], {**cons, **SHARP_IC, "weno_mix_muscl": "T", "mp_weno": "T"}))
+        cases.append(define_case_d(stack, ["proj_cons=T", "Viscous"], {**cons, **viscous_mods}))
         # Small enough for the explicit diffusion limit at the base dt
         conduction = {"fluid_pp(1)%k_therm": 1.0e-4, "fluid_pp(1)%cv": 1.0, "fluid_pp(2)%k_therm": 4.0e-4, "fluid_pp(2)%cv": 1.0}
         cases.append(define_case_d(stack, "Conduction", conduction))
@@ -1526,6 +1527,8 @@ def list_cases() -> typing.List[TestCaseBuilder]:
             capillary = {"patch_icpp(1)%cf_val": 1, "patch_icpp(2)%cf_val": 0, "patch_icpp(3)%cf_val": 1, "sigma": 0.1, "surface_tension": "T"}
             cases.append(define_case_d(stack, "capillary=T", capillary))
             cases.append(define_case_d(stack, ["capillary=T", "surface_tension_model=2"], {**capillary, "surface_tension_model": 2}))
+            cases.append(define_case_d(stack, ["proj_cons=T", "capillary=T"], {**cons, **capillary}))
+            cases.append(define_case_d(stack, ["proj_cons=T", "capillary=T", "surface_tension_model=2"], {**cons, **capillary, "surface_tension_model": 2}))
             cases.append(define_case_d(stack, "2 MPI Ranks", {"m": 29, "n": 29, "p": 49} if len(dim_info[0]) == 3 else {}, ppn=2))
         if len(dim_info[0]) == 2:
             # The six-equation model with every coupling the projection allows, stacked into two cases: viscous no-slip walls,

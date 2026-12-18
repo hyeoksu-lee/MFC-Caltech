@@ -27,7 +27,7 @@ module m_projection
 
     private; public :: s_initialize_projection_module, s_projection_rhs, s_projection_face_props, s_projection_heat, &
         & s_projection_apply, s_projection_dt_begin, s_finalize_projection_module, s_cons_dirk_begin, s_cons_dirk_base, &
-        & s_cons_dirk_stage, s_cons_dirk_restore
+        & s_cons_dirk_stage, s_cons_dirk_restore, s_cons_keep_source
 
     real(wp), allocatable, dimension(:,:,:,:) :: u_face             !< face velocity; index j is the face between cells j and j+1
     real(wp), allocatable, dimension(:,:,:,:) :: u0_face            !< the face velocity that transported the current stage
@@ -61,15 +61,21 @@ module m_projection
     real(wp), allocatable, dimension(:,:,:,:)   :: qb, cw
     integer, allocatable, dimension(:)          :: fq_var
     integer                                     :: nfq, fq_p, fq_a, ncf, cf_ke, cf_u, cf_au, cf_pu, cf_hu, cf_pf, cf_uh, cf_wl
-    real(wp)                                    :: p_floor  !< floor of p + pi_k in the phase isentropes and moduli
+    integer                                     :: fq_c, cf_c, cf_w  !< colour function: face state, flux, and w for its div(w) term
+    integer                                     :: cf_j  !< balanced-force CSF: capillary pressure jump sigma kappa_f (c_b - c_a)
+    !> Explicit sources of the stage (viscous and capillary-stress fluxes) for the momenta and total energy
+    real(wp), allocatable, dimension(:,:,:,:) :: src
+    real(wp)                                  :: p_floor  !< floor of p + pi_k in the phase isentropes and moduli
     $:GPU_DECLARE(create='[fq, cf, qb, cw, fq_var, nfq, fq_p, fq_a, ncf, cf_ke, cf_u, cf_au, cf_pu, cf_hu, cf_pf, cf_uh, cf_wl]')
+    $:GPU_DECLARE(create='[fq_c, cf_c, cf_w, cf_j, src]')
     $:GPU_DECLARE(create='[p_floor]')
     !> proj_cons TR-BDF2: y_n, the stage base and the stage derivatives (slot 1: F_1, which is F_3 of the step before; slot 2: F_2)
     real(wp), allocatable, dimension(:,:,:,:)   :: dirk_y, dirk_b
     real(wp), allocatable, dimension(:,:,:,:,:) :: dirk_f
     logical                                     :: dirk_started
     $:GPU_DECLARE(create='[dirk_y, dirk_b, dirk_f]')
-    integer, parameter :: cw_fked = 1, cw_anew = 2, cw_b = 3  !< cell scratch: kinetic-energy transport, new alpha, base modulus
+    !> Cell scratch: kinetic-energy transport, new alpha, base modulus, base pressure, capillary work rate
+    integer, parameter :: cw_fked = 1, cw_anew = 2, cw_b = 3, cw_pbase = 4, cw_wcap = 5
     !> Extrapolation (-3) faces with bc_[x,y,z]%pres_out set are pressure outlets: the solve couples them to a ghost at pres_out
     logical, dimension(3)  :: has_pres_out
     real(wp), dimension(3) :: pres_out
@@ -337,6 +343,7 @@ contains
         ! The conservative stage forms every flux itself, from these face states
         if (proj_cons) then
             call s_cons_store_faces(id, qL_prim_rs_vf, qR_prim_rs_vf)
+            if (id == 1 .and. well_balanced_st) call s_cons_capillary_jumps(q_prim_vf)
             return
         end if
 
@@ -647,21 +654,10 @@ contains
         integer, intent(in)                                                                        :: stage
         real(wp)                                                                                   :: tau
         real(wp), dimension(3)                                                                     :: accel
-        logical                                                                                    :: converged
 
         tau = rkc(3)*dt/rkc(4)
 
         call s_populate_variables_buffers(bc_type, q_cons_vf, pb_in, mv_in, q_T_sf)
-        if (proj_cons) then
-            if (stage == 1) then
-                proj_pcg_iters = 0
-                proj_pcg_res = 0._wp
-            end if
-            call s_cons_stage(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, tau, converged)
-            if (.not. converged .and. proc_rank == 0) print '(A)', 'proj_cons: pressure iteration not converged'
-            return
-        end if
-
         accel = 0._wp
         if (bodyForces) then
             call s_compute_acceleration(t_rhs)
@@ -1140,9 +1136,10 @@ contains
 
         integer :: i
 
-        nfq = num_fluids + num_dims + 2
+        nfq = num_fluids + num_dims + merge(3, 2, surface_tension)
         fq_p = num_fluids + num_dims + 1
-        fq_a = nfq
+        fq_a = fq_p + 1
+        fq_c = fq_a + 1
         allocate (fq_var(nfq))
         do i = 1, num_fluids
             fq_var(i) = i
@@ -1152,24 +1149,27 @@ contains
         end do
         fq_var(fq_p) = eqn_idx%E
         fq_var(fq_a) = eqn_idx%adv%beg
+        if (surface_tension) fq_var(fq_c) = eqn_idx%c
         ! Fluxes with the transport velocity w: partial densities, momenta, kinetic energy. Then, with the implicit velocity U:
         ! U, alpha_up U, p_up U, H U (H = Gamma(alpha_up) p_up + p_f), p_f, and the predictor and impedance weight
         cf_ke = num_fluids + num_dims + 1
         cf_u = cf_ke + 1; cf_au = cf_ke + 2; cf_pu = cf_ke + 3; cf_hu = cf_ke + 4
-        cf_pf = cf_ke + 5; cf_uh = cf_ke + 6; cf_wl = cf_ke + 7
-        ncf = cf_wl
+        cf_pf = cf_ke + 5; cf_uh = cf_ke + 6; cf_wl = cf_ke + 7; cf_c = cf_ke + 8; cf_w = cf_ke + 9; cf_j = cf_ke + 10
+        ncf = merge(cf_w, cf_wl, surface_tension)
+        if (well_balanced_st) ncf = cf_j
         $:GPU_UPDATE(device='[fq_var, nfq, fq_p, fq_a, ncf, cf_ke, cf_u, cf_au, cf_pu, cf_hu, cf_pf, cf_uh, cf_wl]')
+        $:GPU_UPDATE(device='[fq_c, cf_c, cf_w, cf_j]')
         @:ALLOCATE(fq(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end, 1:nfq, 1:2, &
                    & 1:num_dims))
         @:ALLOCATE(cf(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end, 1:ncf, &
                    & 1:num_dims))
-        @:ALLOCATE(qb(0:m, 0:n, 0:p, 1:sys_size), cw(0:m, 0:n, 0:p, 1:3))
+        @:ALLOCATE(qb(0:m, 0:n, 0:p, 1:sys_size), cw(0:m, 0:n, 0:p, 1:5), src(0:m, 0:n, 0:p, eqn_idx%mom%beg:eqn_idx%E))
+        @:ALLOCATE(dirk_y(0:m, 0:n, 0:p, 1:sys_size), dirk_b(0:m, 0:n, 0:p, 1:sys_size), dirk_f(0:m, 0:n, 0:p, 1:sys_size, 1:2))
         p_floor = -1._wp
-        if (proj_cons_order == 2) then
-            @:ALLOCATE(dirk_y(0:m, 0:n, 0:p, 1:sys_size), dirk_b(0:m, 0:n, 0:p, 1:sys_size), dirk_f(0:m, 0:n, 0:p, 1:sys_size, 1:2))
-            dirk_f = 0._wp
-            $:GPU_UPDATE(device='[dirk_f]')
-        end if
+        dirk_f = 0._wp
+        src = 0._wp
+        cw = 0._wp
+        $:GPU_UPDATE(device='[dirk_f, src, cw]')
         dirk_started = .false.
 
     end subroutine s_cons_initialize
@@ -1256,21 +1256,35 @@ contains
 
         type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
         integer, intent(in)                                 :: j, k, l
-        real(wp)                                            :: z, rho, a, gam, pinf, ke, pres
-        integer                                             :: i
+        real(wp)                                            :: z, rho, a, gam, pinf
 
         rho = max(real(q_cons_vf(1)%sf(j, k, l) + q_cons_vf(2)%sf(j, k, l), wp), sgm_eps)
         a = real(q_cons_vf(eqn_idx%adv%beg)%sf(j, k, l), wp)
         call s_cons_mix(a, gam, pinf)
+        z = sqrt(rho*f_cons_modulus(a, f_cons_pressure(q_cons_vf, j, k, l))/gam)
+
+    end function f_cons_impedance
+
+    !> Pressure of cell (j, k, l) from its conservative state (two-fluid stiffened gas)
+    function f_cons_pressure(q_cons_vf, j, k, l) result(pres)
+
+        $:GPU_ROUTINE(function_name='f_cons_pressure', parallelism='[seq]', cray_inline=True)
+
+        type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
+        integer, intent(in)                                 :: j, k, l
+        real(wp)                                            :: pres, rho, gam, pinf, ke
+        integer                                             :: i
+
+        rho = max(real(q_cons_vf(1)%sf(j, k, l) + q_cons_vf(2)%sf(j, k, l), wp), sgm_eps)
+        call s_cons_mix(real(q_cons_vf(eqn_idx%adv%beg)%sf(j, k, l), wp), gam, pinf)
         ke = 0._wp
         $:GPU_LOOP(parallelism='[seq]')
         do i = eqn_idx%mom%beg, eqn_idx%mom%end
             ke = ke + 0.5_wp*real(q_cons_vf(i)%sf(j, k, l), wp)**2/rho
         end do
         pres = (real(q_cons_vf(eqn_idx%E)%sf(j, k, l), wp) - ke - pinf)/gam
-        z = sqrt(rho*f_cons_modulus(a, pres)/gam)
 
-    end function f_cons_impedance
+    end function f_cons_pressure
 
     !> Conservative stage: one backward-Euler step of size h from the state in q_cons_vf. Mass and momentum move with the transport
     !! face velocity w, alpha and energy with the implicit face velocity U(p); p is the root of the total-energy balance written as
@@ -1286,10 +1300,6 @@ contains
         real(wp)                                                                                   :: excess, res
         integer                                                                                    :: it, iters
 
-        if (p_floor < 0._wp) then
-            call s_mpi_allreduce_min(1.e-2_wp*max(minval(p_stage), sgm_eps), p_floor)
-            $:GPU_UPDATE(device='[p_floor]')
-        end if
         call s_cons_base(q_cons_vf)
         call s_populate_scalar_buffers(bc_type, p_solved_sf)
         if (any(has_pres_out)) call s_pout_ghosts()
@@ -1318,7 +1328,7 @@ contains
     impure subroutine s_cons_base(q_cons_vf)
 
         type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
-        real(wp)                                            :: za, zb
+        real(wp)                                            :: za, zb, pres
         integer                                             :: i, j, k, l
 
         $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l]')
@@ -1329,8 +1339,24 @@ contains
                     do i = 1, sys_size
                         qb(j, k, l, i) = real(q_cons_vf(i)%sf(j, k, l), wp)
                     end do
-                    cw(j, k, l, cw_b) = f_cons_modulus(qb(j, k, l, eqn_idx%adv%beg), p_stage(j, k, l))
-                    p_solved(j, k, l) = real(p_stage(j, k, l), stp)
+                    cw(j, k, l, cw_pbase) = f_cons_pressure(q_cons_vf, j, k, l)
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+        ! Floor of p + pi_k in the phase isentropes and moduli: 1% of the lowest initial pressure
+        if (p_floor < 0._wp) then
+            $:GPU_UPDATE(host='[cw]')
+            pres = minval(cw(:,:,:,cw_pbase))
+            call s_mpi_allreduce_min(1.e-2_wp*max(pres, sgm_eps), p_floor)
+            $:GPU_UPDATE(device='[p_floor]')
+        end if
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
+        do l = 0, p
+            do k = 0, n
+                do j = 0, m
+                    cw(j, k, l, cw_b) = f_cons_modulus(qb(j, k, l, eqn_idx%adv%beg), cw(j, k, l, cw_pbase))
+                    p_solved(j, k, l) = real(cw(j, k, l, cw_pbase), stp)
                 end do
             end do
         end do
@@ -1392,6 +1418,10 @@ contains
                                 ke_up = ke_up + fq(j, k, l, num_fluids + i, s, ${NORM_DIR}$)**2
                             end do
                             cf(j, k, l, cf_ke, ${NORM_DIR}$) = 0.5_wp*mflux*ke_up
+                            if (surface_tension) then
+                                cf(j, k, l, cf_c, ${NORM_DIR}$) = fq(j, k, l, fq_c, s, ${NORM_DIR}$)*w
+                                cf(j, k, l, cf_w, ${NORM_DIR}$) = w
+                            end if
                         end do
                     end do
                 end do
@@ -1408,6 +1438,9 @@ contains
                         q_cons_vf(f_cons_qidx(i))%sf(j, k, l) = real(qb(j, k, l, f_cons_qidx(i)) - h*f_cons_div(i, j, k, l), stp)
                     end do
                     cw(j, k, l, cw_fked) = h*f_cons_div(cf_ke, j, k, l)
+                    ! The colour function is advected: c_t + div(c w) = c div(w)
+                    if (surface_tension) q_cons_vf(eqn_idx%c)%sf(j, k, l) = real(qb(j, k, l, eqn_idx%c) - h*(f_cons_div(cf_c, j, &
+                        & k, l) - qb(j, k, l, eqn_idx%c)*f_cons_div(cf_w, j, k, l)), stp)
                 end do
             end do
         end do
@@ -1446,7 +1479,7 @@ contains
 
         type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
         real(wp), intent(in)                                :: h
-        real(wp)                                            :: rho_a, rho_b, uhat, u_f, pf, a_up, p_up, gam, pinf
+        real(wp)                                            :: rho_a, rho_b, uhat, u_f, pf, a_up, p_up, gam, pinf, pjump
         integer                                             :: j, k, l, s, mom_idx
 
         #:for NORM_DIR, XYZ, STENCIL_VAR, COORDS in &
@@ -1457,7 +1490,7 @@ contains
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
             if (num_dims >= ${NORM_DIR}$) then
                 mom_idx = eqn_idx%mom%beg + ${NORM_DIR - 1}$
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, s, rho_a, rho_b, uhat, u_f, pf, a_up, p_up, gam, pinf]')
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, s, rho_a, rho_b, uhat, u_f, pf, a_up, p_up, gam, pinf, pjump]')
                 do l = face_bounds(3, ${NORM_DIR}$)%beg, face_bounds(3, ${NORM_DIR}$)%end
                     do k = face_bounds(2, ${NORM_DIR}$)%beg, face_bounds(2, ${NORM_DIR}$)%end
                         do j = face_bounds(1, ${NORM_DIR}$)%beg, face_bounds(1, ${NORM_DIR}$)%end
@@ -1465,8 +1498,11 @@ contains
                             rho_b = real(q_cons_vf(1)%sf(${SF(' + 1')}$) + q_cons_vf(2)%sf(${SF(' + 1')}$), wp)
                             uhat = real(q_cons_vf(mom_idx)%sf(j, k, l) + q_cons_vf(mom_idx)%sf(${SF(' + 1')}$), &
                                         & wp)/max(rho_a + rho_b, sgm_eps)
+                            ! The capillary jump offsets the pressure difference (balanced-force CSF)
+                            pjump = 0._wp
+                            if (well_balanced_st) pjump = cf(j, k, l, cf_j, ${NORM_DIR}$)
                             u_f = uhat - f_face_dvel_p(rho_a, rho_b, 0.5_wp*(d${XYZ}$(${SV}$) + d${XYZ}$(${SV}$ + 1)), &
-                                                       & real(p_solved(j, k, l), wp), real(p_solved(${SF(' + 1')}$), wp), h)
+                                                       & real(p_solved(j, k, l), wp), real(p_solved(${SF(' + 1')}$), wp) - pjump, h)
                             if (f_wall_face(f_face_bc(${NORM_DIR}$, j, k, l))) then
                                 uhat = 0._wp
                                 u_f = 0._wp
@@ -1500,7 +1536,7 @@ contains
         real(wp), intent(in) :: h
         real(wp), intent(out) :: excess
         real(wp) :: a_n, p_n, p_it, rho, ke, ke_n, div_u, div_au, v1, v2, p_adv, x1, x2, s1, s2, w1, w2, a, da, da_lin, mom_d
-        real(wp) :: gam, pinf, gam_n, pinf_n, dgam, dpi, res, bpc, vol, tol_eta, tol_cell, g1, g2
+        real(wp) :: gam, pinf, gam_n, pinf_n, dgam, dpi, res, bpc, vol, tol_eta, tol_cell, g1, g2, fcap, wcap
         integer :: j, k, l, d
 
         tol_eta = proj_eta
@@ -1511,23 +1547,30 @@ contains
         g2 = 1._wp + 1._wp/gammas(2)
         excess = -huge(1._wp)
         $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, d, a_n, p_n, p_it, rho, ke, ke_n, div_u, div_au, v1, v2, p_adv, x1, &
-                            & x2, s1, s2, w1, w2, a, da, da_lin, mom_d, gam, pinf, gam_n, pinf_n, res, bpc, vol]', &
+                            & x2, s1, s2, w1, w2, a, da, da_lin, mom_d, gam, pinf, gam_n, pinf_n, res, bpc, vol, fcap, wcap]', &
                             & reduction='[[excess]]', reductionOp='[max]', copyin='[tol_eta, tol_cell, dgam, dpi, g1, g2]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
                     a_n = qb(j, k, l, eqn_idx%adv%beg)
-                    p_n = p_stage(j, k, l)
+                    p_n = cw(j, k, l, cw_pbase)
                     p_it = real(p_solved(j, k, l), wp)
                     rho = max(real(q_cons_vf(1)%sf(j, k, l) + q_cons_vf(2)%sf(j, k, l), wp), sgm_eps)
                     ke_n = 0._wp
                     ke = 0._wp
+                    wcap = 0._wp
                     $:GPU_LOOP(parallelism='[seq]')
                     do d = 1, num_dims
                         ke_n = ke_n + 0.5_wp*qb(j, k, l, eqn_idx%mom%beg + d - 1)**2
-                        mom_d = real(q_cons_vf(eqn_idx%mom%beg + d - 1)%sf(j, k, l), wp) - h*f_cons_div_dir(cf_pf, d, j, k, l)
+                        fcap = 0._wp
+                        if (well_balanced_st) fcap = f_cons_capillary_force(d, j, k, l)
+                        mom_d = real(q_cons_vf(eqn_idx%mom%beg + d - 1)%sf(j, k, l), wp) - h*(f_cons_div_dir(cf_pf, d, j, k, &
+                                     & l) - fcap)
                         ke = ke + 0.5_wp*mom_d**2/rho
+                        ! Work of the capillary force at the mean velocity of the stage, consistent with its kinetic energy
+                        wcap = wcap + 0.5_wp*fcap*(real(q_cons_vf(eqn_idx%mom%beg + d - 1)%sf(j, k, l), wp) + mom_d)/rho
                     end do
+                    cw(j, k, l, cw_wcap) = wcap
                     ke_n = ke_n/max(qb(j, k, l, 1) + qb(j, k, l, 2), sgm_eps)
                     div_u = f_cons_div(cf_u, j, k, l)
                     div_au = f_cons_div(cf_au, j, k, l)
@@ -1550,7 +1593,7 @@ contains
                     call s_cons_mix(a_n, gam_n, pinf_n)
                     ! Total-energy balance as an EOS defect, in a cancellation-free form
                     res = gam*(p_it - p_n) + dgam*da*p_n + dpi*(da - da_lin) + (ke - ke_n) + cw(j, k, l, &
-                               & cw_fked) + h*f_cons_div(cf_hu, j, k, l) + h*pinf_n*div_u
+                               & cw_fked) + h*f_cons_div(cf_hu, j, k, l) + h*pinf_n*div_u - h*wcap
                     excess = max(excess, abs(res/gam) - tol_eta*abs(p_it - p_n) - tol_cell*(abs(p_it) + pinf/gam))
                     bpc = max(gam*p_it + pinf + p_it, 1.e-3_wp*cw(j, k, l, cw_b))
                     vol = dx(j)
@@ -1603,6 +1646,59 @@ contains
 
     end function f_cons_div_dir
 
+    !> Balanced-force CSF force on cell (j, k, l) in direction d, from the capillary jumps J of its two faces weighted as the
+    !! pressure in the face pressures p_f = w p_a + (1 - w) p_b: the momentum's pressure force then vanishes wherever every face
+    !! jump p_b - p_a equals J, whatever the curvature
+    pure function f_cons_capillary_force(d, j, k, l) result(fc)
+
+        $:GPU_ROUTINE(function_name='f_cons_capillary_force', parallelism='[seq]', cray_inline=True)
+
+        integer, intent(in) :: d, j, k, l
+        real(wp)            :: fc
+
+        select case (d)
+        case (1)
+            fc = ((1._wp - cf(j, k, l, cf_wl, 1))*cf(j, k, l, cf_j, 1) + cf(j - 1, k, l, cf_wl, 1)*cf(j - 1, k, l, cf_j, 1))/dx(j)
+        case (2)
+            fc = ((1._wp - cf(j, k, l, cf_wl, 2))*cf(j, k, l, cf_j, 2) + cf(j, k - 1, l, cf_wl, 2)*cf(j, k - 1, l, cf_j, 2))/dy(k)
+        case default
+            fc = ((1._wp - cf(j, k, l, cf_wl, 3))*cf(j, k, l, cf_j, 3) + cf(j, k, l - 1, cf_wl, 3)*cf(j, k, l - 1, cf_j, 3))/dz(l)
+        end select
+
+    end function f_cons_capillary_force
+
+    !> Capillary pressure jumps sigma kappa_f (alpha_b - alpha_a) of every face, from the volume fraction of the state the stage's
+    !! face states come from (the predictor), so the force is second order in time
+    subroutine s_cons_capillary_jumps(q_prim_vf)
+
+        type(scalar_field), dimension(sys_size), intent(in) :: q_prim_vf
+        integer                                             :: j, k, l, adv_idx
+
+        call s_compute_curvature(q_prim_vf)
+        adv_idx = eqn_idx%adv%beg
+        #:for NORM_DIR, STENCIL_VAR, COORDS in &
+                [(1, 'j', '{STENCIL_IDX}, k, l'), &
+                 (2, 'k', 'j, {STENCIL_IDX}, l'), &
+                 (3, 'l', 'j, k, {STENCIL_IDX}')]
+            #:set SV = STENCIL_VAR
+            #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
+            if (num_dims >= ${NORM_DIR}$) then
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]', copyin='[adv_idx]')
+                do l = face_bounds(3, ${NORM_DIR}$)%beg, face_bounds(3, ${NORM_DIR}$)%end
+                    do k = face_bounds(2, ${NORM_DIR}$)%beg, face_bounds(2, ${NORM_DIR}$)%end
+                        do j = face_bounds(1, ${NORM_DIR}$)%beg, face_bounds(1, ${NORM_DIR}$)%end
+                            cf(j, k, l, cf_j, ${NORM_DIR}$) = f_capillary_jump(curv(j, k, l, 1), curv(${SF(' + 1')}$, 1), curv(j, &
+                               & k, l, 2), curv(${SF(' + 1')}$, 2), real(q_prim_vf(adv_idx)%sf(j, k, l), wp), &
+                               & real(q_prim_vf(adv_idx)%sf(${SF(' + 1')}$), wp))
+                        end do
+                    end do
+                end do
+                $:END_GPU_PARALLEL_LOOP()
+            end if
+        #:endfor
+
+    end subroutine s_cons_capillary_jumps
+
     !> Density of the iterate in the ghost cells, for the conductances
     subroutine s_cons_rho_ghosts(q_cons_vf)
 
@@ -1628,6 +1724,7 @@ contains
 
         type(integer_field), dimension(1:num_dims,1:2), intent(in) :: bc_type
         real(wp), intent(in)                                       :: h
+        real(wp)                                                   :: pjump
         integer                                                    :: j, k, l
 
         $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
@@ -1650,13 +1747,15 @@ contains
             #:set SV = STENCIL_VAR
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
             if (num_dims >= ${NORM_DIR}$) then
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l]')
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, pjump]')
                 do l = face_bounds(3, ${NORM_DIR}$)%beg, face_bounds(3, ${NORM_DIR}$)%end
                     do k = face_bounds(2, ${NORM_DIR}$)%beg, face_bounds(2, ${NORM_DIR}$)%end
                         do j = face_bounds(1, ${NORM_DIR}$)%beg, face_bounds(1, ${NORM_DIR}$)%end
+                            pjump = 0._wp
+                            if (well_balanced_st) pjump = cf(j, k, l, cf_j, ${NORM_DIR}$)
                             u_face(j, k, l, ${NORM_DIR}$) = cf(j, k, l, cf_uh, ${NORM_DIR}$) - f_face_dvel_p(rhostar(j, k, l), &
                                    & rhostar(${SF(' + 1')}$), 0.5_wp*(d${XYZ}$(${SV}$) + d${XYZ}$(${SV}$ + 1)), real(p_solved(j, &
-                                   & k, l), wp), real(p_solved(${SF(' + 1')}$), wp), h)
+                                   & k, l), wp), real(p_solved(${SF(' + 1')}$), wp) - pjump, h)
                             if (f_wall_face(f_face_bc(${NORM_DIR}$, j, k, l))) u_face(j, k, l, ${NORM_DIR}$) = 0._wp
                         end do
                     end do
@@ -1672,22 +1771,25 @@ contains
 
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
         real(wp), intent(in)                                   :: h
-        real(wp)                                               :: a, div_e
+        real(wp)                                               :: a, div_e, fcap
         integer                                                :: j, k, l, d
 
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, d, a, div_e]')
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, d, a, div_e, fcap]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
                     $:GPU_LOOP(parallelism='[seq]')
                     do d = 1, num_dims
+                        fcap = 0._wp
+                        if (well_balanced_st) fcap = f_cons_capillary_force(d, j, k, l)
                         q_cons_vf(eqn_idx%mom%beg + d - 1)%sf(j, k, l) = real(real(q_cons_vf(eqn_idx%mom%beg + d - 1)%sf(j, k, &
-                                  & l), wp) - h*f_cons_div_dir(cf_pf, d, j, k, l), stp)
+                                  & l), wp) - h*(f_cons_div_dir(cf_pf, d, j, k, l) - fcap), stp)
                     end do
                     ! Energy flux (H + Pi(alpha_up)) U, with Pi(alpha_up) U = Pi_2 U + (Pi_1 - Pi_2) alpha_up U
                     div_e = f_cons_div(cf_hu, j, k, l) + pi_infs(2)*f_cons_div(cf_u, j, k, &
                                        & l) + (pi_infs(1) - pi_infs(2))*f_cons_div(cf_au, j, k, l)
-                    q_cons_vf(eqn_idx%E)%sf(j, k, l) = real(qb(j, k, l, eqn_idx%E) - cw(j, k, l, cw_fked) - h*div_e, stp)
+                    q_cons_vf(eqn_idx%E)%sf(j, k, l) = real(qb(j, k, l, eqn_idx%E) - cw(j, k, l, cw_fked) - h*div_e + h*cw(j, k, &
+                              & l, cw_wcap), stp)
                     a = min(max(cw(j, k, l, cw_anew), 1.e-12_wp), 1._wp - 1.e-12_wp)
                     q_cons_vf(eqn_idx%adv%beg)%sf(j, k, l) = real(a, stp)
                     q_cons_vf(eqn_idx%adv%beg + 1)%sf(j, k, l) = real(1._wp - a, stp)
@@ -1747,7 +1849,7 @@ contains
             end do
         end do
         $:END_GPU_PARALLEL_LOOP()
-        if (.not. dirk_started) then
+        if (proj_cons_order == 2 .and. .not. dirk_started) then
             call s_cons_dirk_base(q_cons_vf, 0._wp, 0._wp, 0._wp, 0)
             call s_cons_dirk_stage(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, 1.e-3_wp*dt, 1, converged)
             dirk_started = .true.
@@ -1756,8 +1858,10 @@ contains
     end subroutine s_cons_dirk_begin
 
     !> Stage base B = y_n + dt (c1 F_1 + c2 F_2), alpha clipped into (0, 1). q_cons_vf gets the state the stage's face states are
-    !! reconstructed from: B, or with pred > 0 the predictor B + h F_pred for the partial densities and alpha at the velocity and
-    !! pressure of B (a cell whose predictor leaves the admissible set keeps B)
+    !! reconstructed from: B, or with pred > 0 the predictor B + h F_pred for the partial densities and alpha at the pressure of B
+    !! (a cell whose predictor leaves the admissible set keeps B). The velocity is that of B, or with explicit (viscous or
+    !! capillary) sources the predictor's, which they need to be second order; at a strong shock it can drive a trace mass negative
+    !! with WENO
     subroutine s_cons_dirk_base(q_cons_vf, c1, c2, h, pred)
 
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
@@ -1798,10 +1902,15 @@ contains
                             q_cons_vf(2)%sf(j, k, l) = real(r2, stp)
                             q_cons_vf(eqn_idx%adv%beg)%sf(j, k, l) = real(a, stp)
                             q_cons_vf(eqn_idx%adv%beg + 1)%sf(j, k, l) = real(1._wp - a, stp)
-                            ke = ke*(r1 + r2)/rho
+                            ke = 0._wp
                             $:GPU_LOOP(parallelism='[seq]')
                             do i = eqn_idx%mom%beg, eqn_idx%mom%end
-                                q_cons_vf(i)%sf(j, k, l) = real(dirk_b(j, k, l, i)*(r1 + r2)/rho, stp)
+                                if (viscous .or. surface_tension) then
+                                    q_cons_vf(i)%sf(j, k, l) = real(dirk_b(j, k, l, i) + h*dirk_f(j, k, l, i, pred), stp)
+                                else
+                                    q_cons_vf(i)%sf(j, k, l) = real(dirk_b(j, k, l, i)*(r1 + r2)/rho, stp)
+                                end if
+                                ke = ke + 0.5_wp*real(q_cons_vf(i)%sf(j, k, l), wp)**2/max(r1 + r2, sgm_eps)
                             end do
                             call s_cons_mix(a, gam, pinf)
                             q_cons_vf(eqn_idx%E)%sf(j, k, l) = real(gam*pres + pinf + ke, stp)
@@ -1826,12 +1935,18 @@ contains
         logical, intent(out)                                                                       :: converged
         integer                                                                                    :: i, j, k, l
 
-        $:GPU_PARALLEL_LOOP(collapse=4, private='[i, j, k, l]')
+        ! The explicit sources (viscous and capillary-stress fluxes, see s_cons_keep_source) join the stage's base
+
+        $:GPU_PARALLEL_LOOP(collapse=4, private='[i, j, k, l]', copyin='[h]')
         do i = 1, sys_size
             do l = 0, p
                 do k = 0, n
                     do j = 0, m
-                        q_cons_vf(i)%sf(j, k, l) = real(dirk_b(j, k, l, i), stp)
+                        if (i >= eqn_idx%mom%beg .and. i <= eqn_idx%E) then
+                            q_cons_vf(i)%sf(j, k, l) = real(dirk_b(j, k, l, i) + h*src(j, k, l, i), stp)
+                        else
+                            q_cons_vf(i)%sf(j, k, l) = real(dirk_b(j, k, l, i), stp)
+                        end if
                     end do
                 end do
             end do
@@ -1853,6 +1968,28 @@ contains
         $:END_GPU_PARALLEL_LOOP()
 
     end subroutine s_cons_dirk_stage
+
+    !> Keep the explicit sources of the last right-hand side: the momenta and total energy, the rest being zero or redone in the
+    !! stage (the colour function's c div(u) term)
+    subroutine s_cons_keep_source(rhs_vf)
+
+        type(scalar_field), dimension(sys_size), intent(in) :: rhs_vf
+        integer                                             :: i, j, k, l
+
+        if (.not. (viscous .or. surface_tension)) return
+        $:GPU_PARALLEL_LOOP(collapse=4, private='[i, j, k, l]')
+        do i = eqn_idx%mom%beg, eqn_idx%E
+            do l = 0, p
+                do k = 0, n
+                    do j = 0, m
+                        src(j, k, l, i) = real(rhs_vf(i)%sf(j, k, l), wp)
+                    end do
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+
+    end subroutine s_cons_keep_source
 
     !> Back to y_n and the face velocity of the step's start, to retake the step
     subroutine s_cons_dirk_restore(q_cons_vf)
@@ -1894,10 +2031,7 @@ contains
         @:DEALLOCATE(u_face, u0_face, divu_face, p_rate, p_stage, p_step0, face_flux, rhostar, p_sys_rhs, p_guess)
         @:DEALLOCATE(p_solved, curv, grad_alpha, bc_face_x, bc_face_y, bc_face_z)
         if (proj_cons) then
-            @:DEALLOCATE(fq, cf, qb, cw, fq_var)
-            if (proj_cons_order == 2) then
-                @:DEALLOCATE(dirk_y, dirk_b, dirk_f)
-            end if
+            @:DEALLOCATE(fq, cf, qb, cw, fq_var, src, dirk_y, dirk_b, dirk_f)
         end if
         call s_finalize_multigrid_module()
 

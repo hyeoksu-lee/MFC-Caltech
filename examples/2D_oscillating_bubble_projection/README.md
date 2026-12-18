@@ -25,6 +25,9 @@ periods (symbols) against the linear theory (line).
 The measured frequency, from the zero crossings of the axis difference, is 2.454 against Lamb's 2.448 (+0.23%), and the decay
 rate fitted to the peaks is 0.125 against 0.120. The bubble's area changes by less than 1e-4 over the run.
 
+With `--cons` the case runs the conservative projection (`proj_cons`, TR-BDF2 steps, the same balanced-force surface tension, MUSCL
+instead of THINC at the interface). Over 2.5 periods it gives 2.457 (+0.34%) and a decay rate of 0.125; at 16 cells per radius it takes as many steps as `proj_method`.
+
 `check_oscillation.py` reads the finished run and prints these values. It exits 1 if the frequency is farther than `--tol`
 (default 1 %) from Lamb's.
 

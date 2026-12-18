@@ -33,7 +33,7 @@ module m_time_steppers
     use m_thermochem, only: num_species
     use m_body_forces
     use m_projection, only: s_projection_apply, s_projection_dt_begin, s_cons_dirk_begin, s_cons_dirk_base, s_cons_dirk_stage, &
-        & s_cons_dirk_restore
+        & s_cons_dirk_restore, s_cons_keep_source
     use m_stage_hooks, only: s_stage_hooks_pre_ib, s_stage_hooks_post_ib
     use m_derived_variables
     use m_constants, only: model_eqns_6eq, time_stepper_rk1, time_stepper_rk2, time_stepper_rk3, dflt_T_guess
@@ -570,28 +570,31 @@ contains
                 if (s == time_stepper) call s_write_lag_step_output()
             end if
             ! TWIN of s_amr_fine_rk_update_batch (m_amr_rk_update): change the stage algebra here and it must follow
-            $:GPU_PARALLEL_LOOP(collapse=4)
-            do i = 1, sys_size
-                do l = 0, p
-                    do k = 0, n
-                        do j = 0, m
-                            if (s == 1 .and. nstage > 1) then
-                                q_cons_ts(stor)%vf(i)%sf(j, k, l) = q_cons_ts(1)%vf(i)%sf(j, k, l)
-                            end if
-                            if (igr) then
-                                q_cons_ts(1)%vf(i)%sf(j, k, l) = (rk_coef(s, 1)*q_cons_ts(1)%vf(i)%sf(j, k, l) + rk_coef(s, &
-                                          & 2)*q_cons_ts(stor)%vf(i)%sf(j, k, l) + rk_coef(s, 3)*rhs_vf(i)%sf(j, k, &
-                                          & l))/rk_coef(s, 4)
-                            else
-                                q_cons_ts(1)%vf(i)%sf(j, k, l) = (rk_coef(s, 1)*q_cons_ts(1)%vf(i)%sf(j, k, l) + rk_coef(s, &
-                                          & 2)*q_cons_ts(stor)%vf(i)%sf(j, k, l) + rk_coef(s, 3)*dt*rhs_vf(i)%sf(j, k, &
-                                          & l))/rk_coef(s, 4)
-                            end if
+            ! (proj_cons applies its explicit sources in its own stages)
+            if (.not. proj_cons) then
+                $:GPU_PARALLEL_LOOP(collapse=4)
+                do i = 1, sys_size
+                    do l = 0, p
+                        do k = 0, n
+                            do j = 0, m
+                                if (s == 1 .and. nstage > 1) then
+                                    q_cons_ts(stor)%vf(i)%sf(j, k, l) = q_cons_ts(1)%vf(i)%sf(j, k, l)
+                                end if
+                                if (igr) then
+                                    q_cons_ts(1)%vf(i)%sf(j, k, l) = (rk_coef(s, 1)*q_cons_ts(1)%vf(i)%sf(j, k, l) + rk_coef(s, &
+                                              & 2)*q_cons_ts(stor)%vf(i)%sf(j, k, l) + rk_coef(s, 3)*rhs_vf(i)%sf(j, k, &
+                                              & l))/rk_coef(s, 4)
+                                else
+                                    q_cons_ts(1)%vf(i)%sf(j, k, l) = (rk_coef(s, 1)*q_cons_ts(1)%vf(i)%sf(j, k, l) + rk_coef(s, &
+                                              & 2)*q_cons_ts(stor)%vf(i)%sf(j, k, l) + rk_coef(s, 3)*dt*rhs_vf(i)%sf(j, k, &
+                                              & l))/rk_coef(s, 4)
+                                end if
+                            end do
                         end do
                     end do
                 end do
-            end do
-            $:END_GPU_PARALLEL_LOOP()
+                $:END_GPU_PARALLEL_LOOP()
+            end if
             ! Evolve pb and mv for non-polytropic qbmm
             if (qbmm .and. (.not. polytropic)) then
                 $:GPU_PARALLEL_LOOP(collapse=5)
@@ -616,8 +619,8 @@ contains
                 $:END_GPU_PARALLEL_LOOP()
             end if
 
-            if (proj_cons .and. proj_cons_order == 2) then
-                call s_proj_trbdf2(t_step)
+            if (proj_cons) then
+                call s_proj_cons_step(t_step)
             else if (proj_method) then
                 call s_projection_apply(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, rk_coef(s,:), s)
             end if
@@ -712,11 +715,12 @@ contains
 
     end subroutine s_tvd_rk
 
-    !> One TR-BDF2 step of the conservative projection (proj_cons), an L-stable, stiffly accurate ESDIRK whose explicit first stage
-    !! reuses the last stage of the step before. Each implicit stage is a backward-Euler step of the projection from its base, with
-    !! face states reconstructed from the stage predictor. A stage that does not converge (the iteration can cycle at a strong
-    !! shock) retakes the step as one backward-Euler stage, whose derivative is F(y_n+1) for the next step
-    impure subroutine s_proj_trbdf2(t_step)
+    !> One step of the conservative projection (proj_cons): one backward-Euler stage, or TR-BDF2, an L-stable, stiffly accurate
+    !! ESDIRK whose explicit first stage reuses the last stage of the step before. Each implicit stage is a backward-Euler step of
+    !! the projection from its base, with face states and explicit sources from the stage predictor. A TR-BDF2 stage that does not
+    !! converge (the iteration can cycle at a strong shock) retakes the step as one backward-Euler stage, whose derivative is
+    !! F(y_n+1) for the next step
+    impure subroutine s_proj_cons_step(t_step)
 
         integer, intent(in) :: t_step
         real(wp)            :: d, w
@@ -725,24 +729,37 @@ contains
 
         d = 1._wp - sqrt(2._wp)/2._wp
         w = sqrt(2._wp)/4._wp
+        call s_cons_keep_source(rhs_vf)
         call s_cons_dirk_begin(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf)
-        do s = 2, 3
-            call s_cons_dirk_base(q_cons_ts(1)%vf, merge(d, w, s == 2), merge(0._wp, w, s == 2), d*dt, s - 1)
-            call s_compute_rhs(q_cons_ts(1)%vf, q_T_sf, q_prim_vf, bc_type, rhs_vf, pb_ts(1)%sf, rhs_pb, mv_ts(1)%sf, rhs_mv, &
-                               & t_step, 1)
-            call s_cons_dirk_stage(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, d*dt, merge(2, 1, s == 2), converged)
-            if (.not. converged) exit
-        end do
-        if (converged) return
-
-        proj_cons_fallbacks = proj_cons_fallbacks + 1
-        call s_cons_dirk_restore(q_cons_ts(1)%vf)
-        call s_compute_rhs(q_cons_ts(1)%vf, q_T_sf, q_prim_vf, bc_type, rhs_vf, pb_ts(1)%sf, rhs_pb, mv_ts(1)%sf, rhs_mv, t_step, 1)
+        converged = .false.
+        if (proj_cons_order == 2) then
+            do s = 2, 3
+                call s_cons_dirk_base(q_cons_ts(1)%vf, merge(d, w, s == 2), merge(0._wp, w, s == 2), d*dt, s - 1)
+                call s_cons_rhs(t_step)
+                call s_cons_dirk_stage(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, d*dt, merge(2, 1, s == 2), &
+                                       & converged)
+                if (.not. converged) exit
+            end do
+            if (converged) return
+            proj_cons_fallbacks = proj_cons_fallbacks + 1
+            call s_cons_dirk_restore(q_cons_ts(1)%vf)
+            call s_cons_rhs(t_step)
+        end if
         call s_cons_dirk_base(q_cons_ts(1)%vf, 0._wp, 0._wp, 0._wp, 0)
         call s_cons_dirk_stage(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, dt, 1, converged)
         if (.not. converged .and. proc_rank == 0) print '(A,I0)', 'proj_cons: pressure iteration not converged, step ', t_step
 
-    end subroutine s_proj_trbdf2
+    end subroutine s_proj_cons_step
+
+    !> Face states and explicit sources of the state in q_cons_ts(1), for a proj_cons stage
+    impure subroutine s_cons_rhs(t_step)
+
+        integer, intent(in) :: t_step
+
+        call s_compute_rhs(q_cons_ts(1)%vf, q_T_sf, q_prim_vf, bc_type, rhs_vf, pb_ts(1)%sf, rhs_pb, mv_ts(1)%sf, rhs_mv, t_step, 1)
+        call s_cons_keep_source(rhs_vf)
+
+    end subroutine s_cons_rhs
 
     !> Operator splits on the coarse grid after the flow update, over the full step (the fine blocks' are in s_amr_split_fine): the
     !! stiff chemistry ODE (chem_params%reaction_substeps > 0) and the condensed-phase burn (rburn%substeps > 0), each per cell with

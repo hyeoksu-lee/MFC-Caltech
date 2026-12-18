@@ -13,7 +13,7 @@ module m_projection_helpers
 
     implicit none
 
-    private; public :: s_proj_set_bounds, f_wall_face, f_cond, f_face_dvel_p, f_capillary_accel, f_normal
+    private; public :: s_proj_set_bounds, f_wall_face, f_cond, f_face_dvel_p, f_capillary_accel, f_capillary_jump, f_normal
 
 contains
 
@@ -77,11 +77,22 @@ contains
         real(wp), intent(in) :: kappa_a, kappa_b, w_a, w_b, c_a, c_b, rho_a, rho_b, dist
         real(wp)             :: acc
 
-        acc = 0._wp
-        if (w_a + w_b > 0._wp) acc = 2._wp*sigma*(w_a*kappa_a + w_b*kappa_b)/(w_a + w_b)*(c_b - c_a)/(dist*max(rho_a + rho_b, &
-            & sgm_eps))
+        acc = 2._wp*f_capillary_jump(kappa_a, kappa_b, w_a, w_b, c_a, c_b)/(dist*max(rho_a + rho_b, sgm_eps))
 
     end function f_capillary_accel
+
+    !> Capillary pressure jump of a face, sigma kappa_f (c_b - c_a), kappa_f the |grad c|-weighted mean of the cell curvatures
+    pure function f_capillary_jump(kappa_a, kappa_b, w_a, w_b, c_a, c_b) result(jump)
+
+        $:GPU_ROUTINE(function_name='f_capillary_jump', parallelism='[seq]', cray_inline=True)
+
+        real(wp), intent(in) :: kappa_a, kappa_b, w_a, w_b, c_a, c_b
+        real(wp)             :: jump
+
+        jump = 0._wp
+        if (w_a + w_b > 0._wp) jump = sigma*(w_a*kappa_a + w_b*kappa_b)/(w_a + w_b)*(c_b - c_a)
+
+    end function f_capillary_jump
 
     !> Interface normal component, grad_d(c)/|grad(c)|; zero outside the interface band
     pure function f_normal(grad_d, grad_mag) result(nd)

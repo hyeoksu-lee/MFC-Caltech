@@ -2463,8 +2463,10 @@ contains
             end if
         end if
 
-        ! The projection rebuilds the energy from its pressure and applies the balanced-force model on faces
-        if (surface_tension .and. .not. proj_method) then
+        ! The projection rebuilds the energy from its pressure and applies the balanced-force model on faces; the conservative
+        ! projection (proj_cons) carries total energy, so it takes the work of the capillary stress
+        if (surface_tension .and. (.not. proj_method .or. (proj_cons .and. surface_tension_model == surface_tension_model_stress)) &
+            & ) then
             if (csf_flux) then
                 call s_compute_csf_source(idir, q_prim_vf, rhs_vf)
             else

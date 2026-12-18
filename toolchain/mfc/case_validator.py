@@ -314,10 +314,11 @@ PHYSICS_DOCS = {
         "title": "Conservative All-Mach Projection",
         "category": "Feature Compatibility",
         "explanation": (
-            "proj_cons transports the total energy and finds the pressure as the root of the energy balance. Its first version takes "
-            "two stiffened gases without an energy constant (qv), the five-equation model (model_eqns = 2) and one implicit stage "
-            "(time_stepper = 1). Viscosity, surface tension, heat conduction, body forces, Dirichlet (-17) boundaries "
-            "and boundary patches are not yet supported."
+            "proj_cons transports the total energy and finds the pressure as the root of the energy balance. It takes "
+            "two stiffened gases without an energy constant (qv), the five-equation model (model_eqns = 2) and time_stepper = 1 "
+            "(it takes its own stages). Viscous and capillary-stress (surface_tension_model = 1) fluxes enter each stage as "
+            "explicit sources; the balanced-force CSF (surface_tension_model = 2) enters the face velocity of the pressure solve. "
+            "Heat conduction, body forces, Dirichlet (-17) boundaries and boundary patches are not yet supported."
         ),
     },
     "check_non_newtonian": {
@@ -2366,12 +2367,11 @@ class CaseValidator:
             self.prohibit(bc is not None and bc not in [-2, -3, -15, -16, -17], f"proj_method does not support patch_bc({i})%type = {bc}")
 
     def check_projection_cons(self):
-        """Checks the conservative projection (proj_cons), first version: two stiffened gases, five equations, backward Euler"""
+        """Checks the conservative projection (proj_cons): two stiffened gases, five equations, its own time stepping"""
         self.prohibit(self.get("model_eqns") != 2, "proj_cons requires model_eqns = 2")
         self.prohibit(self.get("num_fluids") != 2, "proj_cons requires num_fluids = 2")
-        self.prohibit((self.get("time_stepper") or 3) != 1, "proj_cons requires time_stepper = 1 (one implicit stage)")
-        for flag in ["viscous", "surface_tension", "heat_conduction"]:
-            self.prohibit(self.get(flag, "F") == "T", f"proj_cons does not support {flag} = T")
+        self.prohibit((self.get("time_stepper") or 3) != 1, "proj_cons requires time_stepper = 1 (it takes its own stages)")
+        self.prohibit(self.get("heat_conduction", "F") == "T", "proj_cons does not support heat_conduction = T")
         for d in "xyz":
             self.prohibit(self.get(f"bf_{d}", "F") == "T", "proj_cons does not support body forces")
             for e in ["beg", "end"]:

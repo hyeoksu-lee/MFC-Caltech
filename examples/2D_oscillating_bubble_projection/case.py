@@ -21,6 +21,7 @@ import math
 
 parser = argparse.ArgumentParser(description="2D oscillating bubble, all-Mach pressure projection")
 parser.add_argument("--explicit", action="store_true", help="explicit HLLC at the acoustic limit instead of the projection")
+parser.add_argument("--cons", action="store_true", help="the conservative projection (proj_cons, TR-BDF2) instead of proj_method's")
 args, _ = parser.parse_known_args()
 
 R, eps, L, ppr = 1.0, 0.05, 4.0, 32  # bubble radius, mode amplitude, domain size, cells per radius
@@ -52,7 +53,7 @@ print(
             "num_patches": 2,
             "model_eqns": 2,
             "num_fluids": 2,
-            "time_stepper": 3,
+            "time_stepper": 1 if args.cons else 3,
             "weno_order": 5,
             "weno_eps": 1.0e-16,
             "mp_weno": "T",
@@ -64,7 +65,9 @@ print(
             "bc_y%beg": -2,
             "bc_y%end": -15,
             **({} if args.explicit else {"proj_method": "T", "proj_max_acfl": 100.0}),
-            "int_comp": 2,
+            # proj_cons takes its own stages, and MUSCL instead of THINC at the interface
+            **({"proj_cons": "T", "weno_mix_muscl": "T"} if args.cons else {}),
+            "int_comp": 0 if args.cons else 2,
             "ic_beta": 0.8,
             "viscous": "T",
             "fluid_pp(1)%Re(1)": 1.0 / mu_l,
