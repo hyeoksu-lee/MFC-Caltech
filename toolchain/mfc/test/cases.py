@@ -3373,6 +3373,18 @@ def list_cases() -> typing.List[TestCaseBuilder]:
                 # mpp_lim rescales the liquid fractions to the void fraction per cell in pre_process
                 cases.append(define_case_d(stack, ["2 Fluid(s)", "mpp_lim"], {**two_fluid, "mpp_lim": "T"}))
 
+            # Bubbles inside the pressure solve of the conservative projection, off equilibrium in patch 2
+            cons = {"proj_method": "T", "proj_cons": "T", "time_stepper": 1, "proj_eta": 1e-8, "proj_cell_tol": 1e-12, "proj_tol": 1e-10}
+            cons = {**cons, "adv_n": "T", "polytropic": "T", "bubble_model": 2, "patch_icpp(2)%pres": 1.1}
+            cases.append(define_case_d(stack, "proj_cons=T", cons))
+            if len(dim_info[0]) == 1:
+                cases.append(define_case_d(stack, ["proj_cons=T", "bubble_model=3"], {**cons, "bubble_model": 3}))
+                cases.append(define_case_d(stack, ["proj_cons=T", "proj_cons_order=1"], {**cons, "proj_cons_order": 1}))
+            if len(dim_info[0]) == 2:
+                viscous = {**get_bc_mods(-16, dim_info), "viscous": "T", "fluid_pp(1)%Re(1)": 1.0e3}
+                cases.append(define_case_d(stack, ["proj_cons=T", "polydisperse", "Viscous"], {**cons, **viscous, "polydisperse": "T", "poly_sigma": 0.3}))
+                cases.append(define_case_d(stack, ["proj_cons=T", "2 MPI Ranks"], cons, ppn=2))
+
             stack.push("", {"acoustic_source": "T"})
 
             if len(dim_info[0]) >= 2:

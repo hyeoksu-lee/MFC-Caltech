@@ -2320,6 +2320,8 @@ class CaseValidator:
             return
         if self.get("proj_cons", "F") == "T":
             self.check_projection_cons()
+        else:
+            self.prohibit(self.get("bubbles_euler", "F") == "T", "proj_method supports bubbles_euler only with proj_cons")
 
         omega = self.get("proj_mg_omega")
         self.prohibit(omega is not None and not 0 < omega < 2, "proj_mg_omega must be in (0, 2) for the preconditioner to stay SPD")
@@ -2342,7 +2344,6 @@ class CaseValidator:
             "ib",
             "chemistry",
             "weno_Re_flux",
-            "bubbles_euler",
             "bubbles_lagrange",
             "hypoelasticity",
             "hyperelasticity",
@@ -2371,7 +2372,15 @@ class CaseValidator:
     def check_projection_cons(self):
         """Checks the conservative projection (proj_cons): two stiffened gases, five equations, its own time stepping"""
         self.prohibit(self.get("model_eqns") != 2, "proj_cons requires model_eqns = 2")
-        self.prohibit(self.get("num_fluids") != 2, "proj_cons requires num_fluids = 2")
+        if self.get("bubbles_euler", "F") == "T":
+            self.prohibit(self.get("num_fluids") != 1, "proj_cons with bubbles_euler requires num_fluids = 1 (one liquid)")
+            self.prohibit(self.get("adv_n", "F") != "T", "proj_cons with bubbles_euler requires adv_n = T")
+            self.prohibit(self.get("polytropic", "T") != "T", "proj_cons with bubbles_euler requires polytropic = T")
+            self.prohibit(self.get("bubble_model") not in (2, 3), "proj_cons with bubbles_euler requires bubble_model = 2 or 3")
+            for flag in ("qbmm", "adap_dt", "surface_tension"):
+                self.prohibit(self.get(flag, "F") == "T", f"proj_cons with bubbles_euler does not support {flag} = T")
+        else:
+            self.prohibit(self.get("num_fluids") != 2, "proj_cons requires num_fluids = 2, or bubbles_euler")
         self.prohibit((self.get("time_stepper") or 3) != 1, "proj_cons requires time_stepper = 1 (it takes its own stages)")
         self.prohibit(self.get("heat_conduction", "F") == "T", "proj_cons does not support heat_conduction = T")
         for d in "xyz":

@@ -933,8 +933,8 @@ contains
             call nvtxEndRange
         end if
 
-        ! Add bubbles source term
-        if (bubbles_euler .and. (.not. adap_dt) .and. (.not. qbmm)) then
+        ! Add bubbles source term (proj_cons advances the bubbles inside its pressure solve)
+        if (bubbles_euler .and. (.not. adap_dt) .and. (.not. qbmm) .and. (.not. proj_cons)) then
             call nvtxStartRange("RHS-BUBBLES-SRC")
             ! needs cons_copy_all
             call s_compute_bubble_EE_source(q_cons_qp%vf(1:sys_size), q_prim_qp%vf(1:sys_size), rhs_vf, divu)
