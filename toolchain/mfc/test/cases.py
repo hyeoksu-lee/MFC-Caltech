@@ -3382,6 +3382,9 @@ def list_cases() -> typing.List[TestCaseBuilder]:
                 cases.append(define_case_d(stack, ["proj_cons=T", "bubble_model=3"], {**cons, "bubble_model": 3}))
                 cases.append(define_case_d(stack, ["proj_cons=T", "bubble_model=3", "proj_bub_cg=1.24"], {**cons, "bubble_model": 3, "proj_bub_cg": 1.24}))
                 cases.append(define_case_d(stack, ["proj_cons=T", "proj_cons_order=1"], {**cons, "proj_cons_order": 1}))
+                # Outflow from nearly bubble-free liquid next to the bubbles must not empty it of them
+                jump = {"dt": 2e-3, "patch_icpp(2)%alpha(1)": 1e-9, "patch_icpp(2)%alpha_rho(1)": 1.0, **{f"patch_icpp({i})%vel(1)": 0.3 for i in (1, 2, 3)}}
+                cases.append(define_case_d(stack, ["proj_cons=T", "Bubble Density Jump"], {**cons, **jump}))
             if len(dim_info[0]) == 2:
                 viscous = {**get_bc_mods(-16, dim_info), "viscous": "T", "fluid_pp(1)%Re(1)": 1.0e3}
                 cases.append(define_case_d(stack, ["proj_cons=T", "polydisperse", "Viscous"], {**cons, **viscous, "polydisperse": "T", "poly_sigma": 0.3}))

@@ -1257,7 +1257,7 @@ contains
         real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qL_prim_rs_vf, qR_prim_rs_vf
         type(scalar_field), dimension(sys_size), intent(in) :: q_prim_vf
         real(wp), dimension(0:2), parameter :: ctr_coef = [37._wp/60._wp, -8._wp/60._wp, 1._wp/60._wp]  !< 6th-order centered
-        real(wp) :: jump, th, uc, void, a
+        real(wp) :: jump, th, uc, void, a, ncut
         integer :: i, j, k, l, o
 
         #:for NORM_DIR, STENCIL_VAR, COORDS in &
@@ -1267,7 +1267,7 @@ contains
             #:set SV = STENCIL_VAR
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
             if (id == ${NORM_DIR}$) then
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, o, jump, th, uc, void, a]', copyin='[ctr_coef]')
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, o, jump, th, uc, void, a, ncut]', copyin='[ctr_coef]')
                 do l = face_bounds(3, ${NORM_DIR}$)%beg, face_bounds(3, ${NORM_DIR}$)%end
                     do k = face_bounds(2, ${NORM_DIR}$)%beg, face_bounds(2, ${NORM_DIR}$)%end
                         do j = face_bounds(1, ${NORM_DIR}$)%beg, face_bounds(1, ${NORM_DIR}$)%end
@@ -1324,6 +1324,20 @@ contains
                                         end do
                                         if (num_fluids == 1) fq(j, k, l, fq_a, o, ${NORM_DIR}$) = 0._wp
                                         void = f_cons_face_void(j, k, l, o, ${NORM_DIR}$)
+                                    end if
+                                    ! At most twice the cell's number density (van Leer's bound), or its outflow could empty a cell
+                                    ! with few bubbles however small dt is. The liquid fills the freed volume at its own density
+                                    if (o == 1) then
+                                        ncut = 2._wp*real(q_prim_vf(eqn_idx%n)%sf(j, k, l), wp)
+                                    else
+                                        ncut = 2._wp*real(q_prim_vf(eqn_idx%n)%sf(${SF(' + 1')}$), wp)
+                                    end if
+                                    if (fq(j, k, l, nfq, o, ${NORM_DIR}$) > ncut) then
+                                        ncut = void*ncut/fq(j, k, l, nfq, o, ${NORM_DIR}$)
+                                        a = 1._wp - fq(j, k, l, fq_a, o, ${NORM_DIR}$)
+                                        fq(j, k, l, 1, o, ${NORM_DIR}$) = fq(j, k, l, 1, o, ${NORM_DIR}$)*(a - ncut)/(a - void)
+                                        fq(j, k, l, nfq, o, ${NORM_DIR}$) = fq(j, k, l, nfq, o, ${NORM_DIR}$)*ncut/void
+                                        void = ncut
                                     end if
                                     fq(j, k, l, fq_v, o, ${NORM_DIR}$) = void
                                 end do
