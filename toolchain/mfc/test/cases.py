@@ -3380,6 +3380,7 @@ def list_cases() -> typing.List[TestCaseBuilder]:
             cases.append(define_case_d(stack, "proj_cons=T", cons))
             if len(dim_info[0]) == 1:
                 cases.append(define_case_d(stack, ["proj_cons=T", "bubble_model=3"], {**cons, "bubble_model": 3}))
+                cases.append(define_case_d(stack, ["proj_cons=T", "bubble_model=3", "proj_bub_cg=1.24"], {**cons, "bubble_model": 3, "proj_bub_cg": 1.24}))
                 cases.append(define_case_d(stack, ["proj_cons=T", "proj_cons_order=1"], {**cons, "proj_cons_order": 1}))
             if len(dim_info[0]) == 2:
                 viscous = {**get_bc_mods(-16, dim_info), "viscous": "T", "fluid_pp(1)%Re(1)": 1.0e3}

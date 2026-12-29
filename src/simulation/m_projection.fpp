@@ -2079,9 +2079,9 @@ contains
                             dg = 1._wp
                             $:GPU_LOOP(parallelism='[seq]')
                             do it = 1, bub_max_iter
-                                g = f_cons_bub_defect(r, rc, vc, h, rho, pres, qb(j, k, l, eqn_idx%alf), q)
+                                g = f_cons_bub_defect(r, rc, vc, h, nbub, rho, pres, qb(j, k, l, eqn_idx%alf), q)
                                 dr = tol*r
-                                dg = (f_cons_bub_defect(r + dr, rc, vc, h, rho, pres, qb(j, k, l, eqn_idx%alf), q) - g)/dr
+                                dg = (f_cons_bub_defect(r + dr, rc, vc, h, nbub, rho, pres, qb(j, k, l, eqn_idx%alf), q) - g)/dr
                                 dr = -g/dg
                                 r = max(r + min(dr, r), 0.5_wp*r)
                                 if (abs(dr) <= tol*r) exit
@@ -2090,8 +2090,8 @@ contains
                             bub_r(j, k, l, q) = r
                             v = (r - rc)/h
                             dp = 1.e-4_wp*max(abs(pres), Eu)
-                            g = f_cons_bub_defect(r, rc, vc, h, rho, pres, qb(j, k, l, eqn_idx%alf), q)
-                            drdp = -(f_cons_bub_defect(r, rc, vc, h, rho, pres + dp, qb(j, k, l, eqn_idx%alf), q) - g)/(dp*dg)
+                            g = f_cons_bub_defect(r, rc, vc, h, nbub, rho, pres, qb(j, k, l, eqn_idx%alf), q)
+                            drdp = -(f_cons_bub_defect(r, rc, vc, h, nbub, rho, pres + dp, qb(j, k, l, eqn_idx%alf), q) - g)/(dp*dg)
                             dadp = dadp + 4._wp*pi*nbub*weight(q)*r**2*drdp
                         end if
                         q_cons_vf(qbmm_idx%rs(q))%sf(j, k, l) = real(nbub*r, stp)
@@ -2117,18 +2117,26 @@ contains
 
     end subroutine s_cons_bubbles
 
-    !> Defect (r - rc)/h - vc - h r'' of a bubble's implicit step at radius r, with the radial acceleration of the bubble model
-    function f_cons_bub_defect(r, rc, vc, h, rho, pres, alf, q) result(g)
+    !> Defect (r - rc)/h - vc - h r'' of a bubble's implicit step at radius r, with the radial acceleration of the bubble model.
+    !! With proj_bub_cg > 0 its inertia is that of the liquid within half the distance d to the next bubble, a = 2 r/d (Seo, Lele
+    !! and Tryggvason 2010, Eq. 49): (1 - phi1) r r'' + 3/2 (1 - phi2) v^2 instead of r r'' + 3/2 v^2
+    function f_cons_bub_defect(r, rc, vc, h, nbub, rho, pres, alf, q) result(g)
 
         $:GPU_ROUTINE(function_name='f_cons_bub_defect', parallelism='[seq]', cray_inline=True)
 
-        real(wp), intent(in) :: r, rc, vc, h, rho, pres, alf
+        real(wp), intent(in) :: r, rc, vc, h, nbub, rho, pres, alf
         integer, intent(in)  :: q
-        real(wp)             :: g, v
+        real(wp)             :: g, v, a, acc
 
         v = (r - rc)/h
-        g = v - vc - h*f_rddot(rho, pres, r, v, R0(q), 0._wp, 0._wp, alf, f_isentrope_exponent(gammas(1)), &
-                               & f_isentrope_pressure(pi_infs(1), gammas(1)), 0._wp, 0._wp, 0._wp)
+        acc = f_rddot(rho, pres, r, v, R0(q), 0._wp, 0._wp, alf, f_isentrope_exponent(gammas(1)), &
+                      & f_isentrope_pressure(pi_infs(1), gammas(1)), 0._wp, 0._wp, 0._wp)
+        if (proj_bub_cg > 0._wp) then
+            ! The inertia left vanishes as the bubbles touch (a = 1)
+            a = min(proj_bub_cg*(4._wp/3._wp*pi*nbub)**(1._wp/3._wp)*r, 0.9_wp)
+            acc = (acc + 1.5_wp*(2._wp*a - 3._wp*a**3 + a**4)/(1._wp - a**3)*v**2/r)/(1._wp - 1.5_wp*(a - a**3)/(1._wp - a**3))
+        end if
+        g = v - vc - h*acc
 
     end function f_cons_bub_defect
 
