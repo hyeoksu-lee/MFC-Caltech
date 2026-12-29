@@ -843,10 +843,12 @@ class CaseValidator:
         self.prohibit(cyl_coord, "Bubble models untested in cylindrical coordinates")
         # The ensemble-averaged closure is written for one carrier liquid: the void fraction occupies
         # the last advection slot and the liquid keeps its own coefficients, undiluted. Above two
-        # fluids the mixture rule has no derivation behind it (MFlowCode/MFC#1786).
+        # fluids the mixture rule has no derivation behind it (MFlowCode/MFC#1786), except in proj_cons,
+        # where fluid 2 of 3 is a resolved gas next to the bubbly liquid.
+        resolved_gas = self.get("proj_cons", "F") == "T" and num_fluids == 3
         self.prohibit(
-            num_fluids is not None and num_fluids > 2,
-            "The Ensemble-Averaged Bubble Model is derived for a single carrier liquid; num_fluids must be <= 2",
+            num_fluids is not None and num_fluids > 2 and not resolved_gas,
+            "The Ensemble-Averaged Bubble Model is derived for a single carrier liquid; num_fluids must be <= 2, or 3 (liquid, resolved gas, void) with proj_cons",
         )
 
         # The subgrid void fraction enters the closure as 1/(1 - alpha), an O(alpha) expansion that only
@@ -921,7 +923,8 @@ class CaseValidator:
             return
 
         self.prohibit(not bubbles_euler, "adv_n requires bubbles_euler to be enabled")
-        self.prohibit(num_fluids != 1, "adv_n requires num_fluids = 1")
+        resolved_gas = self.get("proj_cons", "F") == "T" and num_fluids == 3
+        self.prohibit(num_fluids != 1 and not resolved_gas, "adv_n requires num_fluids = 1, or 3 with proj_cons")
         self.prohibit(qbmm, "adv_n is not compatible with qbmm")
 
     def check_hypoelasticity(self):
@@ -1891,7 +1894,8 @@ class CaseValidator:
         """Checks WENO-specific constraints for simulation"""
         if self.get("weno_mix_muscl", "F") == "T":
             self.prohibit(self._get_recon_type() != 1, "weno_mix_muscl requires WENO reconstruction (recon_type = 1)")
-            self.prohibit(self.get("num_fluids") != 2 or self.get("model_eqns") != 2, "weno_mix_muscl requires two fluids and model_eqns = 2")
+            phases = 3 if self.get("bubbles_euler", "F") == "T" else 2
+            self.prohibit(self.get("num_fluids") != phases or self.get("model_eqns") != 2, "weno_mix_muscl requires two fluids (three slots with bubbles_euler) and model_eqns = 2")
             self.prohibit((self.get("int_comp") or 0) > 0, "weno_mix_muscl and int_comp both rewrite the interface face values")
         if self._get_recon_type() != 1:
             return
@@ -2373,7 +2377,8 @@ class CaseValidator:
         """Checks the conservative projection (proj_cons): two stiffened gases, five equations, its own time stepping"""
         self.prohibit(self.get("model_eqns") != 2, "proj_cons requires model_eqns = 2")
         if self.get("bubbles_euler", "F") == "T":
-            self.prohibit(self.get("num_fluids") != 1, "proj_cons with bubbles_euler requires num_fluids = 1 (one liquid)")
+            self.prohibit(self.get("num_fluids") not in (1, 3), "proj_cons with bubbles_euler requires num_fluids = 1 (one liquid) or 3 (liquid, resolved gas, void)")
+            self.prohibit(self.get("num_fluids") == 3 and self.get("weno_mix_muscl", "F") != "T", "proj_cons with bubbles_euler and a resolved gas requires weno_mix_muscl = T")
             self.prohibit(self.get("adv_n", "F") != "T", "proj_cons with bubbles_euler requires adv_n = T")
             self.prohibit(self.get("polytropic", "T") != "T", "proj_cons with bubbles_euler requires polytropic = T")
             self.prohibit(self.get("bubble_model") not in (2, 3), "proj_cons with bubbles_euler requires bubble_model = 2 or 3")

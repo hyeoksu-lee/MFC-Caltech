@@ -227,7 +227,7 @@ DESCRIPTIONS = {
     "proj_newton_max": "proj_cons: most pressure solves per stage",
     "proj_shock_jump": "proj_cons: first-order face states where a neighbouring relative pressure jump exceeds this; 0 off",
     "proj_shock_diss": "proj_cons: implicit acoustic dissipation at pressure jumps per cell above this times |p| + Pi/Gamma; 0 off",
-    "weno_mix_muscl": "Two fluids: van Leer MUSCL for alpha and the partial densities at faces next to a mixture cell, WENO elsewhere",
+    "weno_mix_muscl": "Two fluids, or bubbly liquid and gas: van Leer MUSCL for alpha and the partial densities at faces next to a mixture cell, WENO elsewhere",
     "proj_cons_order": "proj_cons time stepping: 1 backward Euler, 2 TR-BDF2 (second order, L-stable)",
     "proj_woods_modulus": "Six-equation model under the projection: solve with Wood's (relaxed) modulus instead of the frozen sum(alpha_k K_k)",
     "proj_max_acfl": "Cap on the CFL-derived projection time step, as a multiple of the explicit acoustic one (0: no cap)",

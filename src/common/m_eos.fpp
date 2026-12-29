@@ -599,13 +599,19 @@ contains
         ! The bubbly closure is written for one carrier liquid, which keeps its own coefficients
         ! undiluted: Gamma_l*p_l = (E - rho|u|^2/2)/(1 - alf) - Pi_inf_l, the void entering only through
         ! the (1 - alf) that s_compute_pressure applies. There is nothing to sum - the last advection
-        ! slot is the void, not a material - and the checker holds num_fluids <= 2 here.
-        if (bubbles_euler) then
+        ! slot is the void, not a material.
+        if (bubbles_euler .and. num_fluids <= 2) then
             rho_K = alpha_rho_K(1)
             gamma_K = gammas(1)
             pi_inf_K = pi_infs(1)
             ! Energy per unit volume, as below: alpha_rho_K(1) is the liquid partial density
             qv_K = alpha_rho_K(1)*qvs(1)
+        else if (bubbles_euler) then
+            ! Resolved gas (fluid 2) next to the bubbly liquid (proj_cons): the mixture of the two, per volume outside the bubbles
+            rho_K = alpha_rho_K(1) + alpha_rho_K(2)
+            gamma_K = (alpha_K(1)*gammas(1) + alpha_K(2)*gammas(2))/(alpha_K(1) + alpha_K(2))
+            pi_inf_K = (alpha_K(1)*pi_infs(1) + alpha_K(2)*pi_infs(2))/(alpha_K(1) + alpha_K(2))
+            qv_K = alpha_rho_K(1)*qvs(1) + alpha_rho_K(2)*qvs(2)
         else
             rho_K = 0._wp
             gamma_K = 0._wp

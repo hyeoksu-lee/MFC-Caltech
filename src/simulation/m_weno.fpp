@@ -1608,7 +1608,9 @@ contains
 
     !> Two-fluid interface switch: at faces within one cell of a mixture cell (ic_eps <= alpha_1 <= 1 - ic_eps), van Leer MUSCL for
     !! alpha and the partial densities, the latter as alpha times the phase density, both reconstructed. WENO there drives a trace
-    !! phase's mass negative. A face is switched when any of the four cells about it is a mixture cell, the same test on both sides
+    !! phase's mass negative. A face is switched when any of the four cells about it is a mixture cell, the same test on both sides.
+    !! With sub-grid bubbles the resolved gas, fluid 2, takes the place of alpha_1, and the liquid with its bubbles that of the
+    !! other phase: their radii and velocities are reconstructed the same way, and their number density per mass of liquid
     subroutine s_weno_mix_muscl(vL_rs_vf_x, vR_rs_vf_x, weno_dir)
 
         real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(inout) :: vL_rs_vf_x, vR_rs_vf_x
@@ -1616,8 +1618,10 @@ contains
         real(wp), dimension(-2:2)                                                              :: a
         real(wp)                                                                               :: s_a, a_f, r_c, s_r
         logical                                                                                :: mix_lo, mix_hi
-        integer                                                                                :: i, j, k, l, side
+        integer                                                                                :: i, j, k, l, side, a_idx, i_a
 
+        i_a = merge(2, 1, bubbles_euler)
+        a_idx = eqn_idx%adv%beg + i_a - 1
         ! is1_weno is the range along weno_dir
 
         #:for WENO_DIR, COORDS, X_BND, Y_BND, Z_BND in &
@@ -1626,12 +1630,13 @@ contains
              (3, 'j, k, {S}', 'is3_weno', 'is2_weno', 'is1_weno')]
             #:set SF = lambda offs: COORDS.format(S = ('j', 'k', 'l')[WENO_DIR - 1] + offs)
             if (weno_dir == ${WENO_DIR}$) then
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, side, a, s_a, a_f, r_c, s_r, mix_lo, mix_hi]')
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, side, a, s_a, a_f, r_c, s_r, mix_lo, mix_hi]', &
+                                    & copyin='[a_idx, i_a]')
                 do l = ${Z_BND}$%beg, ${Z_BND}$%end
                     do k = ${Y_BND}$%beg, ${Y_BND}$%end
                         do j = ${X_BND}$%beg, ${X_BND}$%end
                             #:for Q in [-2, -1, 0, 1, 2]
-                                a(${Q}$) = v_rs_weno(${SF(' + (' + str(Q) + ')')}$, eqn_idx%adv%beg)
+                                a(${Q}$) = v_rs_weno(${SF(' + (' + str(Q) + ')')}$, a_idx)
                             #:endfor
                             mix_lo = any(a(-2:1) >= ic_eps .and. a(-2:1) <= 1._wp - ic_eps)
                             mix_hi = any(a(-1:2) >= ic_eps .and. a(-1:2) <= 1._wp - ic_eps)
@@ -1643,21 +1648,46 @@ contains
                                         a_f = min(max(a(0) + 0.5_wp*side*s_a, 0._wp), 1._wp)
                                         $:GPU_LOOP(parallelism='[seq]')
                                         do i = 1, 2
-                                            r_c = v_rs_weno(${SF('')}$, i)/f_phase_alpha(a(0), i)
-                                            s_r = f_van_leer(r_c - v_rs_weno(${SF(' - 1')}$, i)/f_phase_alpha(a(-1), i), &
-                                                             & v_rs_weno(${SF(' + 1')}$, i)/f_phase_alpha(a(1), i) - r_c)
+                                            r_c = v_rs_weno(${SF('')}$, i)/f_phase_alpha(a(0), i, i_a)
+                                            s_r = f_van_leer(r_c - v_rs_weno(${SF(' - 1')}$, i)/f_phase_alpha(a(-1), i, i_a), &
+                                                             & v_rs_weno(${SF(' + 1')}$, i)/f_phase_alpha(a(1), i, i_a) - r_c)
+                                            r_c = f_phase_alpha(a_f, i, i_a)*max(r_c + 0.5_wp*side*s_r, 0._wp)
                                             if (side == -1) then
-                                                vL_rs_vf_x(j, k, l, i) = f_phase_alpha(a_f, i)*max(r_c - 0.5_wp*s_r, 0._wp)
+                                                vL_rs_vf_x(j, k, l, i) = r_c
                                             else
-                                                vR_rs_vf_x(j, k, l, i) = f_phase_alpha(a_f, i)*max(r_c + 0.5_wp*s_r, 0._wp)
+                                                vR_rs_vf_x(j, k, l, i) = r_c
                                             end if
                                         end do
+                                        if (bubbles_euler) then
+                                            $:GPU_LOOP(parallelism='[seq]')
+                                            do i = eqn_idx%bub%beg, eqn_idx%n
+                                                if (i < eqn_idx%n) then
+                                                    r_c = v_rs_weno(${SF('')}$, i)
+                                                    r_c = r_c + 0.5_wp*side*f_van_leer(r_c - v_rs_weno(${SF(' - 1')}$, i), &
+                                                                                       & v_rs_weno(${SF(' + 1')}$, i) - r_c)
+                                                else
+                                                    r_c = v_rs_weno(${SF('')}$, i)/v_rs_weno(${SF('')}$, 1)
+                                                    r_c = r_c + 0.5_wp*side*f_van_leer(r_c - v_rs_weno(${SF(' - 1')}$, &
+                                                                                       & i)/v_rs_weno(${SF(' - 1')}$, 1), &
+                                                                                       & v_rs_weno(${SF(' + 1')}$, &
+                                                                                       & i)/v_rs_weno(${SF(' + 1')}$, 1) - r_c)
+                                                    r_c = r_c*merge(vL_rs_vf_x(j, k, l, 1), vR_rs_vf_x(j, k, l, 1), side == -1)
+                                                end if
+                                                if (side == -1) then
+                                                    vL_rs_vf_x(j, k, l, i) = r_c
+                                                else
+                                                    vR_rs_vf_x(j, k, l, i) = r_c
+                                                end if
+                                            end do
+                                        end if
+                                        ! With bubbles the solver takes the void fraction of these bubbles and leaves the liquid the
+                                        ! rest
                                         if (side == -1) then
-                                            vL_rs_vf_x(j, k, l, eqn_idx%adv%beg) = a_f
-                                            vL_rs_vf_x(j, k, l, eqn_idx%adv%end) = 1._wp - a_f
+                                            vL_rs_vf_x(j, k, l, a_idx) = a_f
+                                            if (.not. bubbles_euler) vL_rs_vf_x(j, k, l, eqn_idx%adv%end) = 1._wp - a_f
                                         else
-                                            vR_rs_vf_x(j, k, l, eqn_idx%adv%beg) = a_f
-                                            vR_rs_vf_x(j, k, l, eqn_idx%adv%end) = 1._wp - a_f
+                                            vR_rs_vf_x(j, k, l, a_idx) = a_f
+                                            if (.not. bubbles_euler) vR_rs_vf_x(j, k, l, eqn_idx%adv%end) = 1._wp - a_f
                                         end if
                                     end if
                                 end do
@@ -1671,15 +1701,15 @@ contains
 
     end subroutine s_weno_mix_muscl
 
-    !> Volume fraction of phase i (1 or 2) from alpha_1, floored to keep the phase density finite
-    pure function f_phase_alpha(a1, i) result(a)
+    !> Volume fraction of phase i (1 or 2) from that of phase i_a, floored to keep the phase density finite
+    pure function f_phase_alpha(a1, i, i_a) result(a)
 
         $:GPU_ROUTINE(parallelism='[seq]')
         real(wp), intent(in) :: a1
-        integer, intent(in)  :: i
+        integer, intent(in)  :: i, i_a
         real(wp)             :: a
 
-        a = max(merge(a1, 1._wp - a1, i == 1), sgm_eps)
+        a = max(merge(a1, 1._wp - a1, i == i_a), sgm_eps)
 
     end function f_phase_alpha
 

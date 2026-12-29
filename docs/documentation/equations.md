@@ -553,6 +553,24 @@ where moments \f$\mu_{i_1,i_2} = \int R^{i_1}\,\dot{R}^{i_2}\,f\,dR\,d\dot{R}\f$
 
 \f[\bar{u} = \frac{\mu_{10}}{\mu_{00}}, \quad \bar{v} = \frac{\mu_{01}}{\mu_{00}}, \quad c_{20} = \frac{\mu_{20}}{\mu_{00}} - \bar{u}^2, \quad c_{11} = \frac{\mu_{11}}{\mu_{00}} - \bar{u}\bar{v}, \quad c_{02} = \frac{\mu_{02}}{\mu_{00}} - \bar{v}^2\f]
 
+#### 6.1.7 Resolved Gas Next to Bubbly Liquid (`proj_cons = .true.`, `num_fluids = 3`)
+
+**Source:** `src/simulation/m_projection.fpp`
+
+The liquid and its sub-grid bubbles form one phase of the five-equation model, at the volume fraction \f$\alpha_\ell = 1 - \alpha_g\f$ beside a resolved gas at \f$\alpha_g\f$. The void fraction \f$\alpha_b\f$ is per volume of the mixture, and only the number density is transported, on the flux of the liquid mass:
+
+\f[\alpha_b = \frac{4\pi}{3}\,n_\text{bub}\,\bar{R}^3, \qquad \frac{\partial n_\text{bub}}{\partial t} + \nabla \cdot (n_\text{bub}\,\mathbf{u}) = 0\f]
+
+The mixture pressure is that of Sec. 6.1.1 weighted by the volume of the bubbly liquid,
+
+\f[p = p_l - \alpha_b\left(p_l - \frac{\overline{R^3 p_{bw}}}{\bar{R}^3} - \rho_\ell\frac{\overline{R^3 \dot{R}^2}}{\bar{R}^3}\right)\f]
+
+where the resolved gas is at \f$p_l\f$ and \f$\rho_\ell = \alpha_1\rho_1/(1 - \alpha_g)\f$ is the density of the bubbly liquid. The energy holds the liquid and the resolved gas:
+
+\f[E = \alpha_1\left(\Gamma_1 p_l + \Pi_1\right) + \alpha_g\left(\Gamma_2 p_l + \Pi_2\right) + \frac{1}{2}\rho\,|\mathbf{u}|^2, \qquad \alpha_1 = 1 - \alpha_g - \alpha_b\f]
+
+The radial equation takes \f$p_l\f$, \f$\rho_\ell\f$ and the void fraction of the bubbly liquid, \f$\alpha_b/(1 - \alpha_g)\f$. The liquid and the resolved gas follow their isentropes at the common \f$p_l\f$ (Kapila model).
+
 ### 6.2 Euler-Lagrange Bubbles (`bubbles_lagrange = .true.`) (\cite Maeda18)
 
 **Source:** `src/simulation/m_bubbles_EL.fpp`

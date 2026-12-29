@@ -65,16 +65,22 @@ module m_projection
     integer                                     :: fq_c, cf_c, cf_w  !< colour function: face state, flux, and w for its div(w) term
     integer                                     :: cf_j  !< balanced-force CSF: capillary pressure jump sigma kappa_f (c_b - c_a)
     integer                                     :: cf_kd  !< proj_shock_diss: coefficient of the velocity jump in the face pressure
-    !> Sub-grid bubbles: first slot of the bubble variables (n R, n V of each bin, then n) in fq and in cf, and the slots of the
-    !! face velocity of the stage base and of its excess over the average of the cell velocities
-    integer :: fq_b, cf_b, cf_ub, cf_du
-    !> Gamma and Pi of the mixture's two ends, alpha_1 = 1 and alpha_1 = 0. With bubbles alpha_1 is the void fraction, whose gas
-    !! holds no energy, so the first end is zero
-    real(wp), dimension(2)                      :: mix_gam, mix_pi
+    !> Sub-grid bubbles: first slot of the bubble variables (n R, n V of each bin, then n) in fq and in cf, the slots of the face
+    !! velocity of the stage base and of its excess over the average of the cell velocities, and of the void fraction and its flux
+    integer :: fq_b, cf_b, cf_ub, cf_du, fq_v, cf_vu
+    !> A cell holds phase A at the volume fraction a, sub-grid bubbles at the void fraction v and phase B in the rest. Two fluids: A
+    !! and B are fluids 1 and 2, v = 0. With bubbles B is the liquid, fluid 1, and A the resolved gas, fluid 2 of 3 (the last slot
+    !! is the void), or absent if num_fluids = 1. The bubbles' gas holds no energy. a_idx: alpha of A. For A and B: Gamma, Pi, the
+    !! isentropic exponent and the stiffened-gas pi
+    integer                :: a_idx
+    real(wp), dimension(2) :: mix_gam, mix_pi, mix_g, mix_pik
+    !> The face velocity is a state of its own (see s_cons_face_excess). It is less damped, and next to a resolved interface it
+    !! rings
+    logical                                     :: carry_uf
     real(wp), allocatable, dimension(:,:,:,:)   :: bub_r  !< bubble radii of the last iterate, where the next one starts
     real(wp), allocatable, dimension(:,:,:,:,:) :: dirk_uf  !< TR-BDF2 derivatives of the face velocity, slots as in dirk_f
     integer, parameter                          :: bub_max_iter = 60  !< most Newton iterations of one bubble's implicit step
-    $:GPU_DECLARE(create='[fq_b, cf_b, cf_ub, cf_du, mix_gam, mix_pi, bub_r, dirk_uf]')
+    $:GPU_DECLARE(create='[fq_b, cf_b, cf_ub, cf_du, fq_v, cf_vu, a_idx, mix_gam, mix_pi, mix_g, mix_pik, bub_r, dirk_uf, carry_uf]')
     !> Explicit sources of the stage (viscous and capillary-stress fluxes) for the momenta and total energy
     real(wp), allocatable, dimension(:,:,:,:) :: src
     real(wp)                                  :: p_floor  !< floor of p + pi_k in the phase isentropes and moduli
@@ -97,9 +103,11 @@ module m_projection
     real(wp), allocatable, dimension(:,:,:,:,:) :: dirk_f
     logical                                     :: dirk_started
     $:GPU_DECLARE(create='[dirk_y, dirk_b, dirk_f]')
-    !> Cell scratch: kinetic-energy transport, new alpha, base modulus, base pressure, capillary work rate, and with bubbles the
-    !! liquid pressure iterate (p_solved then holds the mixture pressure) and the bubble compliance d(alpha)/dp
-    integer, parameter :: cw_fked = 1, cw_anew = 2, cw_b = 3, cw_pbase = 4, cw_wcap = 5, cw_pit = 6, cw_dadp = 7
+    !> Cell scratch: kinetic-energy transport, a of the base and new, base modulus, base pressure, capillary work rate, the void
+    !! fraction v of the base and new, and with bubbles the pressure iterate of A and B (p_solved then holds the mixture pressure)
+    !! and the compliance dv/dp
+    integer, parameter :: cw_fked = 1, cw_anew = 2, cw_b = 3, cw_pbase = 4, cw_wcap = 5, cw_abase = 6, cw_vbase = 7, cw_vnew = 8, &
+        & cw_pit = 9, cw_dvdp = 10
     !> Extrapolation (-3) faces with bc_[x,y,z]%pres_out set are pressure outlets: the solve couples them to a ghost at pres_out
     logical, dimension(3)  :: has_pres_out
     real(wp), dimension(3) :: pres_out
@@ -1160,12 +1168,15 @@ contains
 
         integer :: i
 
-        nfq = num_fluids + num_dims + merge(3, 2, surface_tension)
+        nfq = num_fluids + num_dims + merge(3, 2, surface_tension .or. bubbles_euler)
         fq_b = nfq + 1
         if (bubbles_euler) nfq = nfq + eqn_idx%n - eqn_idx%bub%beg + 1
         fq_p = num_fluids + num_dims + 1
         fq_a = fq_p + 1
         fq_c = fq_a + 1
+        fq_v = fq_a + 1
+        carry_uf = bubbles_euler .and. num_fluids == 1
+        a_idx = eqn_idx%adv%beg + merge(1, 0, bubbles_euler .and. num_fluids > 1)
         allocate (fq_var(nfq))
         do i = 1, num_fluids
             fq_var(i) = i
@@ -1174,20 +1185,21 @@ contains
             fq_var(num_fluids + i) = eqn_idx%mom%beg + i - 1
         end do
         fq_var(fq_p) = eqn_idx%E
-        fq_var(fq_a) = eqn_idx%adv%beg
+        fq_var(fq_a) = a_idx
         if (surface_tension) fq_var(fq_c) = eqn_idx%c
+        if (bubbles_euler) fq_var(fq_v) = eqn_idx%alf
         do i = fq_b, nfq
             fq_var(i) = eqn_idx%bub%beg + i - fq_b
         end do
         mix_gam = gammas(1)
         mix_pi = pi_infs(1)
-        if (bubbles_euler) then
-            mix_gam(1) = 0._wp
-            mix_pi(1) = 0._wp
-        else
-            mix_gam(2) = gammas(2)
-            mix_pi(2) = pi_infs(2)
+        if (num_fluids > 1) then
+            i = merge(1, 2, bubbles_euler)
+            mix_gam(i) = gammas(2)
+            mix_pi(i) = pi_infs(2)
         end if
+        mix_g = 1._wp + 1._wp/mix_gam
+        mix_pik = mix_pi/(mix_gam + 1._wp)
         ! Fluxes with the transport velocity w: partial densities, momenta, kinetic energy. Then, with the implicit velocity U:
         ! U, alpha_up U, p_up U, H U (H = Gamma(alpha_up) p_up + p_f), p_f, and the predictor and impedance weight
         cf_ke = num_fluids + num_dims + 1
@@ -1199,19 +1211,23 @@ contains
         if (proj_shock_diss > 0._wp) ncf = cf_kd
         cf_ub = ncf + 1
         cf_du = ncf + 2
-        cf_b = ncf + 3
+        cf_vu = ncf + 3
+        cf_b = ncf + 4
         if (bubbles_euler) ncf = cf_b + nfq - fq_b
         diss_reach = min(4, buff_size - 1)
         $:GPU_UPDATE(device='[fq_var, nfq, fq_p, fq_a, ncf, cf_ke, cf_u, cf_au, cf_pu, cf_hu, cf_pf, cf_uh, cf_wl]')
-        $:GPU_UPDATE(device='[fq_c, cf_c, cf_w, cf_j, cf_kd, diss_reach, fq_b, cf_b, cf_ub, cf_du, mix_gam, mix_pi]')
+        $:GPU_UPDATE(device='[fq_c, cf_c, cf_w, cf_j, cf_kd, diss_reach, fq_b, cf_b, cf_ub, cf_du, fq_v, cf_vu, a_idx, carry_uf]')
+        $:GPU_UPDATE(device='[mix_gam, mix_pi, mix_g, mix_pik]')
         @:ALLOCATE(fq(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end, 1:nfq, 1:2, &
                    & 1:num_dims))
         @:ALLOCATE(cf(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end, 1:ncf, &
                    & 1:num_dims))
-        @:ALLOCATE(qb(0:m, 0:n, 0:p, 1:sys_size), cw(0:m, 0:n, 0:p, 1:7), src(0:m, 0:n, 0:p, eqn_idx%mom%beg:eqn_idx%E))
+        @:ALLOCATE(qb(0:m, 0:n, 0:p, 1:sys_size), cw(0:m, 0:n, 0:p, 1:cw_dvdp), src(0:m, 0:n, 0:p, eqn_idx%mom%beg:eqn_idx%E))
         @:ALLOCATE(dirk_y(0:m, 0:n, 0:p, 1:sys_size), dirk_b(0:m, 0:n, 0:p, 1:sys_size), dirk_f(0:m, 0:n, 0:p, 1:sys_size, 1:3))
         if (bubbles_euler) then
             @:ALLOCATE(bub_r(0:m, 0:n, 0:p, 1:nb))
+        end if
+        if (carry_uf) then
             @:ALLOCATE(dirk_uf(-1:m, -1:n, -1:p, 1:num_dims, 1:3))
             dirk_uf = 0._wp
             $:GPU_UPDATE(device='[dirk_uf]')
@@ -1240,7 +1256,7 @@ contains
         integer, intent(in)                                                                 :: id
         real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qL_prim_rs_vf, qR_prim_rs_vf
         type(scalar_field), dimension(sys_size), intent(in)                                 :: q_prim_vf
-        real(wp)                                                                            :: jump
+        real(wp)                                                                            :: jump, void, a
         integer                                                                             :: i, j, k, l, o
 
         #:for NORM_DIR, STENCIL_VAR, COORDS in &
@@ -1250,7 +1266,7 @@ contains
             #:set SV = STENCIL_VAR
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
             if (id == ${NORM_DIR}$) then
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, o, jump]')
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, o, jump, void, a]')
                 do l = face_bounds(3, ${NORM_DIR}$)%beg, face_bounds(3, ${NORM_DIR}$)%end
                     do k = face_bounds(2, ${NORM_DIR}$)%beg, face_bounds(2, ${NORM_DIR}$)%end
                         do j = face_bounds(1, ${NORM_DIR}$)%beg, face_bounds(1, ${NORM_DIR}$)%end
@@ -1274,12 +1290,15 @@ contains
                                 end if
                             end do
                             if (bubbles_euler) then
-                                ! Cell values where a reconstruction leaves a negative radius or number density, and the void
-                                ! fraction of the reconstructed bubbles, so that uniform bubbles stay uniform
+                                ! Cell values where a reconstruction leaves a negative radius, number density or volume, and the
+                                ! void fraction of the reconstructed bubbles, so that uniform bubbles stay uniform
                                 $:GPU_LOOP(parallelism='[seq]')
                                 do o = 1, 2
-                                    if (min(f_cons_face_void(j, k, l, o, ${NORM_DIR}$), fq(j, k, l, 1, o, &
-                                        & ${NORM_DIR}$)) <= 0._wp) then
+                                    if (num_fluids == 1) fq(j, k, l, fq_a, o, ${NORM_DIR}$) = 0._wp
+                                    void = f_cons_face_void(j, k, l, o, ${NORM_DIR}$)
+                                    a = fq(j, k, l, fq_a, o, ${NORM_DIR}$)
+                                    if (min(void, fq(j, k, l, 1, o, ${NORM_DIR}$), 1._wp - a - void) <= 0._wp .or. min(a, fq(j, &
+                                        & k, l, min(2, num_fluids), o, ${NORM_DIR}$)) < 0._wp) then
                                         $:GPU_LOOP(parallelism='[seq]')
                                         do i = 1, nfq
                                             if (o == 1) then
@@ -1288,8 +1307,10 @@ contains
                                                 fq(j, k, l, i, o, ${NORM_DIR}$) = real(q_prim_vf(fq_var(i))%sf(${SF(' + 1')}$), wp)
                                             end if
                                         end do
+                                        if (num_fluids == 1) fq(j, k, l, fq_a, o, ${NORM_DIR}$) = 0._wp
+                                        void = f_cons_face_void(j, k, l, o, ${NORM_DIR}$)
                                     end if
-                                    fq(j, k, l, fq_a, o, ${NORM_DIR}$) = f_cons_face_void(j, k, l, o, ${NORM_DIR}$)
+                                    fq(j, k, l, fq_v, o, ${NORM_DIR}$) = void
                                 end do
                             end if
                         end do
@@ -1352,53 +1373,82 @@ contains
 
     end function f_cons_rho
 
-    !> Mixture Gamma and Pi of the two-fluid stiffened gas at volume fraction a (of fluid 1, or of the bubbles)
-    pure subroutine s_cons_mix(a, gam, pinf)
+    !> Volume fraction a of phase A in cell (j, k, l), and the void fraction v of its bubbles
+    subroutine s_cons_volumes(q_cons_vf, j, k, l, a, v)
+
+        $:GPU_ROUTINE(function_name='s_cons_volumes', parallelism='[seq]', cray_inline=True)
+
+        type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
+        integer, intent(in)                                 :: j, k, l
+        real(wp), intent(out)                               :: a, v
+
+        a = 0._wp
+        v = 0._wp
+        if (num_fluids > 1) a = real(q_cons_vf(a_idx)%sf(j, k, l), wp)
+        if (bubbles_euler) v = real(q_cons_vf(eqn_idx%alf)%sf(j, k, l), wp)
+
+    end subroutine s_cons_volumes
+
+    !> Volume fraction in slot i of the advected ones, from a and v
+    pure function f_cons_alpha(i, a, v) result(alpha)
+
+        $:GPU_ROUTINE(function_name='f_cons_alpha', parallelism='[seq]', cray_inline=True)
+
+        integer, intent(in)  :: i
+        real(wp), intent(in) :: a, v
+        real(wp)             :: alpha
+
+        alpha = 1._wp - a - v
+        if (num_fluids > 1 .and. i == a_idx) alpha = a
+        if (bubbles_euler .and. i == eqn_idx%alf) alpha = v
+
+    end function f_cons_alpha
+
+    !> Keep the volume fractions of phase A and of the bubbles, and what they leave, off zero
+    pure subroutine s_cons_clip(a, v)
+
+        $:GPU_ROUTINE(function_name='s_cons_clip', parallelism='[seq]', cray_inline=True)
+
+        real(wp), intent(inout) :: a, v
+        real(wp), parameter     :: a_min = 1.e-12_wp
+
+        if (bubbles_euler) v = min(max(v, a_min), 1._wp - a_min)
+        if (num_fluids > 1) a = min(max(a, a_min), 1._wp - v - a_min)
+
+    end subroutine s_cons_clip
+
+    !> Mixture Gamma and Pi at the volume fraction a of phase A and the void fraction v
+    pure subroutine s_cons_mix(a, v, gam, pinf)
 
         $:GPU_ROUTINE(function_name='s_cons_mix', parallelism='[seq]', cray_inline=True)
 
-        real(wp), intent(in)  :: a
+        real(wp), intent(in)  :: a, v
         real(wp), intent(out) :: gam, pinf
 
-        gam = a*mix_gam(1) + (1._wp - a)*mix_gam(2)
-        pinf = a*mix_pi(1) + (1._wp - a)*mix_pi(2)
+        gam = a*mix_gam(1) + (1._wp - a - v)*mix_gam(2)
+        pinf = a*mix_pi(1) + (1._wp - a - v)*mix_pi(2)
 
     end subroutine s_cons_mix
 
-    !> Kapila-model modulus factor B = rho e + p + (Gamma' p + Pi') K, which sets the acoustic impedance
-    pure function f_cons_modulus(a, pres) result(bmod)
+    !> Kapila-model modulus factor B = rho e + p + (Gamma' p + Pi') K, which sets the acoustic impedance. The bubbles keep their
+    !! volume: they respond through their own dynamics
+    pure function f_cons_modulus(a, v, pres) result(bmod)
 
         $:GPU_ROUTINE(function_name='f_cons_modulus', parallelism='[seq]', cray_inline=True)
 
-        real(wp), intent(in) :: a, pres
+        real(wp), intent(in) :: a, v, pres
         real(wp)             :: bmod, gam, pinf, z1, z2, kap
 
-        call s_cons_mix(a, gam, pinf)
-        if (bubbles_euler) then
-            ! The liquid's: the bubbles respond through their own dynamics
-            bmod = gam*pres + pinf + pres
-            return
-        end if
+        call s_cons_mix(a, v, gam, pinf)
         ! Phase moduli floored: trace gas under tension must not make K singular
-        z1 = (1._wp + 1._wp/gammas(1))*max(pres + f_cons_pik(1), p_floor)
-        z2 = (1._wp + 1._wp/gammas(2))*max(pres + f_cons_pik(2), p_floor)
-        kap = a*(1._wp - a)*(z2 - z1)/(a*z2 + (1._wp - a)*z1)
+        z1 = mix_g(1)*max(pres + mix_pik(1), p_floor)
+        z2 = mix_g(2)*max(pres + mix_pik(2), p_floor)
+        kap = a*((1._wp - a)*(z2 - z1) + v*z1)/(a*z2 + (1._wp - a - v)*z1)
         bmod = gam*pres + pinf + pres
-        bmod = max(bmod + ((gammas(1) - gammas(2))*pres + pi_infs(1) - pi_infs(2))*kap, 1.e-3_wp*bmod)
+        bmod = max(bmod + ((mix_gam(1) - mix_gam(2))*pres + mix_pi(1) - mix_pi(2))*kap + v*(mix_gam(2)*pres + mix_pi(2)), &
+                   & 1.e-3_wp*bmod)
 
     end function f_cons_modulus
-
-    !> Stiffened-gas pi of fluid i, from MFC's Pi_i = g pi/(g - 1) and Gamma_i = 1/(g - 1)
-    pure function f_cons_pik(i) result(pik)
-
-        $:GPU_ROUTINE(function_name='f_cons_pik', parallelism='[seq]', cray_inline=True)
-
-        integer, intent(in) :: i
-        real(wp)            :: pik
-
-        pik = pi_infs(i)/(gammas(i) + 1._wp)
-
-    end function f_cons_pik
 
     !> Acoustic impedance of cell (j, k, l) from its conservative state
     function f_cons_impedance(q_cons_vf, j, k, l) result(z)
@@ -1407,27 +1457,28 @@ contains
 
         type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
         integer, intent(in)                                 :: j, k, l
-        real(wp)                                            :: z, rho, a, gam, pinf
+        real(wp)                                            :: z, rho, a, v, gam, pinf
 
         rho = max(f_cons_rho(q_cons_vf, j, k, l), sgm_eps)
-        a = real(q_cons_vf(eqn_idx%adv%beg)%sf(j, k, l), wp)
-        call s_cons_mix(a, gam, pinf)
-        z = sqrt(rho*f_cons_modulus(a, f_cons_pressure(q_cons_vf, j, k, l))/gam)
+        call s_cons_volumes(q_cons_vf, j, k, l, a, v)
+        call s_cons_mix(a, v, gam, pinf)
+        z = sqrt(rho*f_cons_modulus(a, v, f_cons_pressure(q_cons_vf, j, k, l))/gam)
 
     end function f_cons_impedance
 
-    !> Pressure of cell (j, k, l) from its conservative state (two-fluid stiffened gas)
+    !> Pressure of cell (j, k, l) from its conservative state (that of phases A and B)
     function f_cons_pressure(q_cons_vf, j, k, l) result(pres)
 
         $:GPU_ROUTINE(function_name='f_cons_pressure', parallelism='[seq]', cray_inline=True)
 
         type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
         integer, intent(in)                                 :: j, k, l
-        real(wp)                                            :: pres, rho, gam, pinf, ke
+        real(wp)                                            :: pres, rho, a, v, gam, pinf, ke
         integer                                             :: i
 
         rho = max(f_cons_rho(q_cons_vf, j, k, l), sgm_eps)
-        call s_cons_mix(real(q_cons_vf(eqn_idx%adv%beg)%sf(j, k, l), wp), gam, pinf)
+        call s_cons_volumes(q_cons_vf, j, k, l, a, v)
+        call s_cons_mix(a, v, gam, pinf)
         ke = 0._wp
         $:GPU_LOOP(parallelism='[seq]')
         do i = eqn_idx%mom%beg, eqn_idx%mom%end
@@ -1589,9 +1640,10 @@ contains
 
         type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
         integer, intent(in)                                 :: j, k, l
-        real(wp)                                            :: scl, gam, pinf
+        real(wp)                                            :: scl, a, v, gam, pinf
 
-        call s_cons_mix(real(q_cons_vf(eqn_idx%adv%beg)%sf(j, k, l), wp), gam, pinf)
+        call s_cons_volumes(q_cons_vf, j, k, l, a, v)
+        call s_cons_mix(a, v, gam, pinf)
         scl = abs(real(p_solved(j, k, l), wp)) + pinf/gam
 
     end function f_cons_pscale
@@ -1771,10 +1823,10 @@ contains
     impure subroutine s_cons_base(q_cons_vf)
 
         type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
-        real(wp)                                            :: za, zb, pres
+        real(wp)                                            :: za, zb, pres, a, v
         integer                                             :: i, j, k, l
 
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l]')
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, a, v]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
@@ -1783,6 +1835,10 @@ contains
                         qb(j, k, l, i) = real(q_cons_vf(i)%sf(j, k, l), wp)
                     end do
                     cw(j, k, l, cw_pbase) = f_cons_pressure(q_cons_vf, j, k, l)
+                    call s_cons_volumes(q_cons_vf, j, k, l, a, v)
+                    cw(j, k, l, cw_abase) = a
+                    cw(j, k, l, cw_anew) = a
+                    cw(j, k, l, cw_vbase) = v
                 end do
             end do
         end do
@@ -1798,7 +1854,7 @@ contains
         do l = 0, p
             do k = 0, n
                 do j = 0, m
-                    cw(j, k, l, cw_b) = f_cons_modulus(qb(j, k, l, eqn_idx%adv%beg), cw(j, k, l, cw_pbase))
+                    cw(j, k, l, cw_b) = f_cons_modulus(cw(j, k, l, cw_abase), cw(j, k, l, cw_vbase), cw(j, k, l, cw_pbase))
                     p_solved(j, k, l) = real(cw(j, k, l, cw_pbase), stp)
                     if (bubbles_euler) then
                         cw(j, k, l, cw_pit) = cw(j, k, l, cw_pbase)
@@ -1944,7 +2000,7 @@ contains
 
         type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
         real(wp), intent(in)                                :: h
-        real(wp)                                            :: rho_a, rho_b, uhat, u_f, pf, a_up, p_up, gam, pinf, pjump
+        real(wp)                                            :: rho_a, rho_b, uhat, u_f, pf, a_up, v_up, p_up, gam, pinf, pjump
         integer                                             :: j, k, l, s, mom_idx
 
         #:for NORM_DIR, XYZ, STENCIL_VAR, COORDS in &
@@ -1955,7 +2011,8 @@ contains
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
             if (num_dims >= ${NORM_DIR}$) then
                 mom_idx = eqn_idx%mom%beg + ${NORM_DIR - 1}$
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, s, rho_a, rho_b, uhat, u_f, pf, a_up, p_up, gam, pinf, pjump]')
+                $:GPU_PARALLEL_LOOP(collapse=3, &
+                                    & private='[j, k, l, s, rho_a, rho_b, uhat, u_f, pf, a_up, v_up, p_up, gam, pinf, pjump]')
                 do l = face_bounds(3, ${NORM_DIR}$)%beg, face_bounds(3, ${NORM_DIR}$)%end
                     do k = face_bounds(2, ${NORM_DIR}$)%beg, face_bounds(2, ${NORM_DIR}$)%end
                         do j = face_bounds(1, ${NORM_DIR}$)%beg, face_bounds(1, ${NORM_DIR}$)%end
@@ -1964,7 +2021,7 @@ contains
                             uhat = real(q_cons_vf(mom_idx)%sf(j, k, l) + q_cons_vf(mom_idx)%sf(${SF(' + 1')}$), &
                                         & wp)/max(rho_a + rho_b, sgm_eps)
                             ! The face velocity is a state of its own, so its difference from the cells' does not depend on h
-                            if (bubbles_euler) uhat = uhat + cf(j, k, l, cf_du, ${NORM_DIR}$)
+                            if (carry_uf) uhat = uhat + cf(j, k, l, cf_du, ${NORM_DIR}$)
                             ! The capillary jump offsets the pressure difference (balanced-force CSF)
                             pjump = 0._wp
                             if (well_balanced_st) pjump = cf(j, k, l, cf_j, ${NORM_DIR}$)
@@ -1979,7 +2036,12 @@ contains
                             s = merge(1, 2, u_face(j, k, l, ${NORM_DIR}$) >= 0._wp)
                             a_up = fq(j, k, l, fq_a, s, ${NORM_DIR}$)
                             p_up = fq(j, k, l, fq_p, s, ${NORM_DIR}$)
-                            call s_cons_mix(a_up, gam, pinf)
+                            v_up = 0._wp
+                            if (bubbles_euler) then
+                                v_up = fq(j, k, l, fq_v, s, ${NORM_DIR}$)
+                                cf(j, k, l, cf_vu, ${NORM_DIR}$) = v_up*u_f
+                            end if
+                            call s_cons_mix(a_up, v_up, gam, pinf)
                             cf(j, k, l, cf_u, ${NORM_DIR}$) = u_f
                             cf(j, k, l, cf_au, ${NORM_DIR}$) = a_up*u_f
                             cf(j, k, l, cf_pu, ${NORM_DIR}$) = p_up*u_f
@@ -1996,31 +2058,33 @@ contains
     end subroutine s_cons_faces
 
     !> Sub-grid bubbles: one implicit step of size h of every bin's radial equation (Rayleigh-Plesset or Keller-Miksis), forced by
-    !! the liquid pressure iterate, from the transported radii and velocities in q_cons_vf, which it replaces. It must be this same
-    !! implicit step: split or sub-cycled bubbles are unstable or ring against the liquid's compressibility. Sets the void fraction,
-    !! its compliance d(alpha)/dp and the mixture pressure (p_solved, with ghosts), as HLLC forms it
+    !! the pressure iterate, from the transported radii and velocities in q_cons_vf, which it replaces. It must be this same
+    !! implicit step: split or sub-cycled bubbles are unstable or ring against the liquid's compressibility. The density and void
+    !! fraction of the radial equation are those of the bubbly liquid alone. Sets the void fraction, its compliance dv/dp and the
+    !! mixture pressure (p_solved, with ghosts), as HLLC forms it
     impure subroutine s_cons_bubbles(q_cons_vf, bc_type, h)
 
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
         type(integer_field), dimension(1:num_dims,1:2), intent(in) :: bc_type
         real(wp), intent(in) :: h
-        real(wp) :: nbub, rho, pres, rc, vc, r, v, acc, dr, g, dg, dv, dp, r3, r3v2, r3pb, drdp, dadp, a, bad, bad_glb, tol
+        real(wp) :: nbub, rho, alf, pres, rc, vc, r, v, dr, g, dg, dp, r3, r3v2, r3pb, drdp, dvdp, void, bad, bad_glb, tol
         integer :: j, k, l, q, it
 
         tol = sqrt(epsilon(1._wp))
         bad = 0._wp
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, q, it, nbub, rho, pres, rc, vc, r, v, acc, dr, g, dg, dv, dp, r3, &
-                            & r3v2, r3pb, drdp, dadp, a]', reduction='[[bad]]', reductionOp='[max]', copyin='[h, tol]')
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, q, it, nbub, rho, alf, pres, rc, vc, r, v, dr, g, dg, dp, r3, r3v2, &
+                            & r3pb, drdp, dvdp, void]', reduction='[[bad]]', reductionOp='[max]', copyin='[h, tol]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
                     nbub = real(q_cons_vf(eqn_idx%n)%sf(j, k, l), wp)
-                    rho = f_cons_rho(q_cons_vf, j, k, l)
+                    rho = real(q_cons_vf(1)%sf(j, k, l), wp)/(1._wp - cw(j, k, l, cw_anew))
+                    alf = cw(j, k, l, cw_vbase)/(1._wp - cw(j, k, l, cw_abase))
                     pres = cw(j, k, l, cw_pit)
                     r3 = 0._wp
                     r3v2 = 0._wp
                     r3pb = 0._wp
-                    dadp = 0._wp
+                    dvdp = 0._wp
                     $:GPU_LOOP(parallelism='[seq]')
                     do q = 1, nb
                         rc = real(q_cons_vf(qbmm_idx%rs(q))%sf(j, k, l), wp)/nbub
@@ -2028,16 +2092,16 @@ contains
                         r = rc
                         v = vc
                         ! As in the explicit solver, bubbles below small_alf are passive
-                        if (qb(j, k, l, eqn_idx%alf) >= small_alf) then
+                        if (alf >= small_alf) then
                             ! Newton on r = rc + h v(r), v = vc + h acc(r, v), with difference quotients of acc
                             r = bub_r(j, k, l, q)
                             dr = huge(1._wp)
                             dg = 1._wp
                             $:GPU_LOOP(parallelism='[seq]')
                             do it = 1, bub_max_iter
-                                g = f_cons_bub_defect(r, rc, vc, h, rho, pres, qb(j, k, l, eqn_idx%alf), q)
+                                g = f_cons_bub_defect(r, rc, vc, h, rho, pres, alf, q)
                                 dr = tol*r
-                                dg = (f_cons_bub_defect(r + dr, rc, vc, h, rho, pres, qb(j, k, l, eqn_idx%alf), q) - g)/dr
+                                dg = (f_cons_bub_defect(r + dr, rc, vc, h, rho, pres, alf, q) - g)/dr
                                 dr = -g/dg
                                 r = max(r + min(dr, r), 0.5_wp*r)
                                 if (abs(dr) <= tol*r) exit
@@ -2046,9 +2110,9 @@ contains
                             bub_r(j, k, l, q) = r
                             v = (r - rc)/h
                             dp = 1.e-4_wp*max(abs(pres), Eu)
-                            g = f_cons_bub_defect(r, rc, vc, h, rho, pres, qb(j, k, l, eqn_idx%alf), q)
-                            drdp = -(f_cons_bub_defect(r, rc, vc, h, rho, pres + dp, qb(j, k, l, eqn_idx%alf), q) - g)/(dp*dg)
-                            dadp = dadp + 4._wp*pi*nbub*weight(q)*r**2*drdp
+                            g = f_cons_bub_defect(r, rc, vc, h, rho, pres, alf, q)
+                            drdp = -(f_cons_bub_defect(r, rc, vc, h, rho, pres + dp, alf, q) - g)/(dp*dg)
+                            dvdp = dvdp + 4._wp*pi*nbub*weight(q)*r**2*drdp
                         end if
                         q_cons_vf(qbmm_idx%rs(q))%sf(j, k, l) = real(nbub*r, stp)
                         q_cons_vf(qbmm_idx%vs(q))%sf(j, k, l) = real(nbub*v, stp)
@@ -2056,12 +2120,12 @@ contains
                         r3v2 = r3v2 + weight(q)*r**3*v**2
                         r3pb = r3pb + weight(q)*r**3*f_cpbw_KM(R0(q), r, v, 0._wp)
                     end do
-                    a = 4._wp/3._wp*pi*nbub*r3
-                    if (.not. a < 1._wp) bad = 1._wp
-                    cw(j, k, l, cw_anew) = a
-                    cw(j, k, l, cw_dadp) = min(dadp, 0._wp)
-                    p_solved(j, k, l) = real((1._wp - a)*pres, stp)
-                    if (a >= small_alf) p_solved(j, k, l) = real((1._wp - a)*pres + a*(r3pb + rho*r3v2)/r3, stp)
+                    void = 4._wp/3._wp*pi*nbub*r3
+                    if (.not. void < 1._wp) bad = 1._wp
+                    cw(j, k, l, cw_vnew) = void
+                    cw(j, k, l, cw_dvdp) = min(dvdp, 0._wp)
+                    p_solved(j, k, l) = real((1._wp - void)*pres, stp)
+                    if (alf >= small_alf) p_solved(j, k, l) = real((1._wp - void)*pres + void*(r3pb + rho*r3v2)/r3, stp)
                 end do
             end do
         end do
@@ -2210,27 +2274,24 @@ contains
         real(wp), intent(in) :: h
         real(wp), intent(out) :: excess
         real(wp) :: a_n, p_n, p_it, rho, ke, ke_n, div_u, div_au, v1, v2, p_adv, x1, x2, s1, s2, w1, w2, a, da, da_lin, mom_d
-        real(wp) :: gam, pinf, gam_n, pinf_n, dgam, dpi, res, bpc, vol, tol_eta, tol_cell, g1, g2, fcap, wcap, dadp
+        real(wp) :: v, v_n, dv, dv_lin, div_vu, dvdp, share
+        real(wp) :: gam, pinf, gam_n, pinf_n, dgam, dpi, res, bpc, vol, tol_eta, tol_cell, fcap, wcap, dadp
         integer :: j, k, l, d
 
         tol_eta = proj_eta
         tol_cell = max(proj_cell_tol, 10._wp*epsilon(1._wp))
         dgam = mix_gam(1) - mix_gam(2)
         dpi = mix_pi(1) - mix_pi(2)
-        g1 = 0._wp
-        g2 = 0._wp
-        if (.not. bubbles_euler) then
-            g1 = 1._wp + 1._wp/gammas(1)
-            g2 = 1._wp + 1._wp/gammas(2)
-        end if
         excess = -huge(1._wp)
         $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, d, a_n, p_n, p_it, rho, ke, ke_n, div_u, div_au, v1, v2, p_adv, x1, &
                             & x2, s1, s2, w1, w2, a, da, da_lin, mom_d, gam, pinf, gam_n, pinf_n, res, bpc, vol, fcap, wcap, &
-                            & dadp]', reduction='[[excess]]', reductionOp='[max]', copyin='[tol_eta, tol_cell, dgam, dpi, g1, g2]')
+                            & dadp, v, v_n, dv, dv_lin, div_vu, dvdp, share]', reduction='[[excess]]', reductionOp='[max]', &
+                            & copyin='[tol_eta, tol_cell, dgam, dpi]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
-                    a_n = qb(j, k, l, eqn_idx%adv%beg)
+                    a_n = cw(j, k, l, cw_abase)
+                    v_n = cw(j, k, l, cw_vbase)
                     p_n = cw(j, k, l, cw_pbase)
                     p_it = merge(cw(j, k, l, cw_pit), real(p_solved(j, k, l), wp), bubbles_euler)
                     rho = max(f_cons_rho(q_cons_vf, j, k, l), sgm_eps)
@@ -2252,32 +2313,38 @@ contains
                     ke_n = ke_n/max(qb(j, k, l, 1) + merge(qb(j, k, l, 2), 0._wp, num_fluids > 1), sgm_eps)
                     div_u = f_cons_div(cf_u, j, k, l)
                     div_au = f_cons_div(cf_au, j, k, l)
+                    v = 0._wp
+                    dvdp = 0._wp
+                    div_vu = 0._wp
                     if (bubbles_euler) then
-                        a = cw(j, k, l, cw_anew)
-                        dadp = cw(j, k, l, cw_dadp)
-                    else
-                        ! Each phase volume is advected, then follows its own isentrope from the advected pressure to p_it, with a
-                        ! smooth positive floor on p + pi_k; a = V1/(V1 + V2) stays in (0, 1) for any step
-                        v1 = max(a_n - h*div_au, tiny(1._wp))
-                        v2 = max(1._wp - a_n - h*(div_u - div_au), tiny(1._wp))
-                        p_adv = p_n - h*f_cons_div(cf_pu, j, k, l) + h*p_n*div_u
-                        x1 = p_it + f_cons_pik(1)
-                        x2 = p_it + f_cons_pik(2)
-                        s1 = sqrt(x1*x1 + 4._wp*p_floor**2)
-                        s2 = sqrt(x2*x2 + 4._wp*p_floor**2)
-                        w1 = v1*(f_cons_hq(p_adv + f_cons_pik(1))/(0.5_wp*(x1 + s1)))**(1._wp/g1)
-                        w2 = v2*(f_cons_hq(p_adv + f_cons_pik(2))/(0.5_wp*(x2 + s2)))**(1._wp/g2)
-                        a = w1/(w1 + w2)
-                        cw(j, k, l, cw_anew) = a
-                        dadp = a*(1._wp - a)*(1._wp/(g2*s2) - 1._wp/(g1*s1))
+                        v = cw(j, k, l, cw_vnew)
+                        dvdp = cw(j, k, l, cw_dvdp)
+                        div_vu = f_cons_div(cf_vu, j, k, l)
                     end if
+                    ! The volumes of A and B are advected, then follow their own isentropes from the advected pressure to p_it, with
+                    ! a smooth positive floor on p + pi_k, and share what the bubbles leave: a stays in (0, 1 - v) for any step
+                    v1 = max(a_n - h*div_au, tiny(1._wp))
+                    v2 = max(1._wp - a_n - v_n - h*(div_u - div_au - div_vu), tiny(1._wp))
+                    p_adv = p_n - h*f_cons_div(cf_pu, j, k, l) + h*p_n*div_u
+                    x1 = p_it + mix_pik(1)
+                    x2 = p_it + mix_pik(2)
+                    s1 = sqrt(x1*x1 + 4._wp*p_floor**2)
+                    s2 = sqrt(x2*x2 + 4._wp*p_floor**2)
+                    w1 = v1*(f_cons_hq(p_adv + mix_pik(1))/(0.5_wp*(x1 + s1)))**(1._wp/mix_g(1))
+                    w2 = v2*(f_cons_hq(p_adv + mix_pik(2))/(0.5_wp*(x2 + s2)))**(1._wp/mix_g(2))
+                    share = w1/(w1 + w2)
+                    a = (1._wp - v)*share
+                    dadp = a*(1._wp - share)*(1._wp/(mix_g(2)*s2) - 1._wp/(mix_g(1)*s1)) - share*dvdp
+                    cw(j, k, l, cw_anew) = a
                     da = a - a_n
                     da_lin = -h*div_au + h*a_n*div_u
-                    call s_cons_mix(a, gam, pinf)
-                    call s_cons_mix(a_n, gam_n, pinf_n)
+                    dv = v - v_n
+                    dv_lin = -h*div_vu + h*v_n*div_u
+                    call s_cons_mix(a, v, gam, pinf)
+                    call s_cons_mix(a_n, v_n, gam_n, pinf_n)
                     ! Total-energy balance as an EOS defect, in a cancellation-free form
-                    res = gam*(p_it - p_n) + dgam*da*p_n + dpi*(da - da_lin) + (ke - ke_n) + cw(j, k, l, &
-                               & cw_fked) + h*f_cons_div(cf_hu, j, k, l) + h*pinf_n*div_u - h*wcap
+                    res = gam*(p_it - p_n) + (dgam*da - mix_gam(2)*dv)*p_n + dpi*(da - da_lin) - mix_pi(2)*(dv - dv_lin) + (ke &
+                               & - ke_n) + cw(j, k, l, cw_fked) + h*f_cons_div(cf_hu, j, k, l) + h*pinf_n*div_u - h*wcap
                     excess = max(excess, abs(res/gam) - tol_eta*abs(p_it - p_n) - tol_cell*(abs(p_it) + pinf/gam))
                     bpc = max(gam*p_it + pinf + p_it, 1.e-3_wp*cw(j, k, l, cw_b))
                     ! Not a solution: the mixture's squared sound speed is negative there
@@ -2287,8 +2354,8 @@ contains
                     vol = dx(j)
                     if (num_dims > 1) vol = vol*dy(k)
                     if (num_dims > 2) vol = vol*dz(l)
-                    ! The compliance da/dp, Wood's or the bubbles', sits on the diagonal
-                    mg_lev(1)%diag(j, k, l) = vol*(gam_n + (dgam*p_it + dpi)*dadp)/(bpc*h*h)
+                    ! The compliances da/dp (Wood's) and dv/dp (the bubbles') sit on the diagonal
+                    mg_lev(1)%diag(j, k, l) = vol*(gam_n + (dgam*p_it + dpi)*dadp - (mix_gam(2)*p_it + mix_pi(2))*dvdp)/(bpc*h*h)
                     p_sys_rhs(j, k, l) = -res*vol/(bpc*h*h)
                     p_guess(j, k, l) = 0._wp
                     rhostar(j, k, l) = rho
@@ -2420,7 +2487,7 @@ contains
                 do j = 0, m
                     if (bubbles_euler) then
                         cw(j, k, l, cw_pit) = cw(j, k, l, cw_pit) + p_guess(j, k, l)
-                        p_guess(j, k, l) = (1._wp - cw(j, k, l, cw_anew))*p_guess(j, k, l)
+                        p_guess(j, k, l) = (1._wp - cw(j, k, l, cw_vnew))*p_guess(j, k, l)
                     end if
                     p_solved(j, k, l) = real(real(p_solved(j, k, l), wp) + p_guess(j, k, l), stp)
                 end do
@@ -2462,10 +2529,10 @@ contains
 
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
         real(wp), intent(in)                                   :: h
-        real(wp)                                               :: a, div_e, fcap
+        real(wp)                                               :: a, v, div_e, fcap
         integer                                                :: j, k, l, d
 
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, d, a, div_e, fcap]')
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, d, a, v, div_e, fcap]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
@@ -2476,14 +2543,22 @@ contains
                         q_cons_vf(eqn_idx%mom%beg + d - 1)%sf(j, k, l) = real(real(q_cons_vf(eqn_idx%mom%beg + d - 1)%sf(j, k, &
                                   & l), wp) - h*(f_cons_div_dir(cf_pf, d, j, k, l) - fcap), stp)
                     end do
-                    ! Energy flux (H + Pi(alpha_up)) U, with Pi(alpha_up) U = Pi_2 U + (Pi_1 - Pi_2) alpha_up U
+                    ! Energy flux (H + Pi(a_up, v_up)) U, with Pi(a_up, v_up) U = Pi_B U + (Pi_A - Pi_B) a_up U - Pi_B v_up U
                     div_e = f_cons_div(cf_hu, j, k, l) + mix_pi(2)*f_cons_div(cf_u, j, k, &
                                        & l) + (mix_pi(1) - mix_pi(2))*f_cons_div(cf_au, j, k, l)
+                    v = 0._wp
+                    if (bubbles_euler) then
+                        v = cw(j, k, l, cw_vnew)
+                        div_e = div_e - mix_pi(2)*f_cons_div(cf_vu, j, k, l)
+                    end if
                     q_cons_vf(eqn_idx%E)%sf(j, k, l) = real(qb(j, k, l, eqn_idx%E) - cw(j, k, l, cw_fked) - h*div_e + h*cw(j, k, &
                               & l, cw_wcap), stp)
-                    a = min(max(cw(j, k, l, cw_anew), 1.e-12_wp), 1._wp - 1.e-12_wp)
-                    q_cons_vf(eqn_idx%adv%beg)%sf(j, k, l) = real(a, stp)
-                    if (num_fluids > 1) q_cons_vf(eqn_idx%adv%beg + 1)%sf(j, k, l) = real(1._wp - a, stp)
+                    a = cw(j, k, l, cw_anew)
+                    call s_cons_clip(a, v)
+                    $:GPU_LOOP(parallelism='[seq]')
+                    do d = eqn_idx%adv%beg, eqn_idx%adv%end
+                        q_cons_vf(d)%sf(j, k, l) = real(f_cons_alpha(d, a, v), stp)
+                    end do
                 end do
             end do
         end do
@@ -2549,23 +2624,24 @@ contains
 
     end subroutine s_cons_dirk_begin
 
-    !> Stage base B = y_n + dt (c1 F_1 + c2 F_2), alpha (with bubbles, the void fraction of its n and n R) clipped into (0, 1).
-    !! q_cons_vf gets the state the stage's face states are reconstructed from: B, or with pred > 0 the predictor B + h F_pred (a
-    !! cell whose predictor leaves the admissible set keeps B). Velocity and pressure must be predicted too: at those of B, any
-    !! upwind reconstruction is unstable above Mach 0.03 or so. Their change is limited to pred_max of the sound speed and modulus:
-    !! at a strong shock it could drive a trace mass negative
+    !> Stage base B = y_n + dt (c1 F_1 + c2 F_2), alpha clipped into (0, 1). q_cons_vf gets the state the stage's face states are
+    !! reconstructed from: B, or with pred > 0 the predictor B + h F_pred (a cell whose predictor leaves the admissible set keeps
+    !! B). Velocity and pressure must be predicted too: at those of B, any upwind reconstruction is unstable above Mach 0.03 or so.
+    !! Their change is limited to pred_max of the sound speed and modulus: at a strong shock it could drive a trace mass negative.
+    !! The void fraction of B is combined like the energy only so that the pressure can be read off that energy (its own n and R
+    !! give another void fraction, and in a stiff liquid a pressure far off); the stage ends with that of its n and R
     subroutine s_cons_dirk_base(q_cons_vf, c1, c2, h, pred)
 
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
         real(wp), intent(in)                                   :: c1, c2, h
         integer, intent(in)                                    :: pred
         real(wp), parameter                                    :: pred_max = 0.03_wp
-        real(wp)                                               :: rho, ke, gam, pinf, pres, a, r1, r2, rc2, dv2, p_new, th
+        real(wp)                                               :: rho, ke, gam, pinf, pres, a, v, r1, r2, rc2, dv2, p_new, th
         integer                                                :: i, j, k, l
         logical                                                :: ok
 
-        if (bubbles_euler) call s_cons_face_base(c1, c2)
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, rho, ke, gam, pinf, pres, a, r1, r2, rc2, dv2, p_new, th, ok]', &
+        if (carry_uf) call s_cons_face_base(c1, c2)
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, rho, ke, gam, pinf, pres, a, v, r1, r2, rc2, dv2, p_new, th, ok]', &
                             & copyin='[c1, c2, h, pred]')
         do l = 0, p
             do k = 0, n
@@ -2574,11 +2650,15 @@ contains
                     do i = 1, sys_size
                         dirk_b(j, k, l, i) = dirk_y(j, k, l, i) + dt*(c1*dirk_f(j, k, l, i, 1) + c2*dirk_f(j, k, l, i, 2))
                     end do
-                    a = dirk_b(j, k, l, eqn_idx%adv%beg)
-                    if (bubbles_euler) a = f_cons_dirk_void(j, k, l, 0._wp, 1)
-                    a = min(max(a, 1.e-12_wp), 1._wp - 1.e-12_wp)
-                    dirk_b(j, k, l, eqn_idx%adv%beg) = a
-                    if (num_fluids > 1) dirk_b(j, k, l, eqn_idx%adv%beg + 1) = 1._wp - a
+                    a = 0._wp
+                    v = 0._wp
+                    if (num_fluids > 1) a = dirk_b(j, k, l, a_idx)
+                    if (bubbles_euler) v = dirk_b(j, k, l, eqn_idx%alf)
+                    call s_cons_clip(a, v)
+                    $:GPU_LOOP(parallelism='[seq]')
+                    do i = eqn_idx%adv%beg, eqn_idx%adv%end
+                        dirk_b(j, k, l, i) = f_cons_alpha(i, a, v)
+                    end do
                     $:GPU_LOOP(parallelism='[seq]')
                     do i = 1, sys_size
                         q_cons_vf(i)%sf(j, k, l) = real(dirk_b(j, k, l, i), stp)
@@ -2590,14 +2670,13 @@ contains
                         do i = eqn_idx%mom%beg, eqn_idx%mom%end
                             ke = ke + 0.5_wp*dirk_b(j, k, l, i)**2/rho
                         end do
-                        call s_cons_mix(a, gam, pinf)
+                        call s_cons_mix(a, v, gam, pinf)
                         pres = (dirk_b(j, k, l, eqn_idx%E) - ke - pinf)/gam
                         rc2 = max(gam*pres + pinf + pres, 0._wp)/gam
                         r1 = dirk_b(j, k, l, 1) + h*dirk_f(j, k, l, 1, pred)
                         r2 = 0._wp
                         if (num_fluids > 1) r2 = dirk_b(j, k, l, 2) + h*dirk_f(j, k, l, 2, pred)
-                        a = dirk_b(j, k, l, eqn_idx%adv%beg) + h*dirk_f(j, k, l, eqn_idx%adv%beg, pred)
-                        ok = r1 >= 0._wp .and. r2 >= 0._wp .and. (bubbles_euler .or. (a > 0._wp .and. a < 1._wp))
+                        ok = r1 >= 0._wp .and. r2 >= 0._wp
                         if (bubbles_euler) then
                             ! Bubbles too fast for the step keep B
                             $:GPU_LOOP(parallelism='[seq]')
@@ -2605,23 +2684,28 @@ contains
                                 ok = ok .and. abs(h*dirk_f(j, k, l, qbmm_idx%rs(i), pred)) <= 0.5_wp*dirk_b(j, k, l, qbmm_idx%rs(i))
                             end do
                             ok = ok .and. abs(h*dirk_f(j, k, l, eqn_idx%n, pred)) <= 0.5_wp*dirk_b(j, k, l, eqn_idx%n)
-                            if (ok) a = f_cons_dirk_void(j, k, l, h, pred)
-                            ok = ok .and. a < 1._wp
+                            v = v + h*dirk_f(j, k, l, eqn_idx%alf, pred)
+                            ok = ok .and. v > 0._wp
                         end if
+                        if (num_fluids > 1) then
+                            a = a + h*dirk_f(j, k, l, a_idx, pred)
+                            ok = ok .and. a > 0._wp
+                        end if
+                        ok = ok .and. a + v < 1._wp
                         if (ok) then
                             q_cons_vf(1)%sf(j, k, l) = real(r1, stp)
-                            q_cons_vf(eqn_idx%adv%beg)%sf(j, k, l) = real(a, stp)
-                            if (num_fluids > 1) then
-                                q_cons_vf(2)%sf(j, k, l) = real(r2, stp)
-                                q_cons_vf(eqn_idx%adv%beg + 1)%sf(j, k, l) = real(1._wp - a, stp)
-                            end if
+                            if (num_fluids > 1) q_cons_vf(2)%sf(j, k, l) = real(r2, stp)
                             if (bubbles_euler) then
                                 $:GPU_LOOP(parallelism='[seq]')
                                 do i = eqn_idx%bub%beg, eqn_idx%n
                                     q_cons_vf(i)%sf(j, k, l) = real(dirk_b(j, k, l, i) + h*dirk_f(j, k, l, i, pred), stp)
                                 end do
                             end if
-                            call s_cons_mix(a, gam, pinf)
+                            $:GPU_LOOP(parallelism='[seq]')
+                            do i = eqn_idx%adv%beg, eqn_idx%adv%end
+                                q_cons_vf(i)%sf(j, k, l) = real(f_cons_alpha(i, a, v), stp)
+                            end do
+                            call s_cons_mix(a, v, gam, pinf)
                             ke = 0._wp
                             dv2 = 0._wp
                             $:GPU_LOOP(parallelism='[seq]')
@@ -2650,25 +2734,6 @@ contains
 
     end subroutine s_cons_dirk_base
 
-    !> Void fraction 4/3 pi n <R^3> of the state B + h F_slot, from its n and n R
-    function f_cons_dirk_void(j, k, l, h, slot) result(a)
-
-        $:GPU_ROUTINE(function_name='f_cons_dirk_void', parallelism='[seq]', cray_inline=True)
-
-        integer, intent(in)  :: j, k, l, slot
-        real(wp), intent(in) :: h
-        real(wp)             :: a
-        integer              :: q
-
-        a = 0._wp
-        $:GPU_LOOP(parallelism='[seq]')
-        do q = 1, nb
-            a = a + weight(q)*(dirk_b(j, k, l, qbmm_idx%rs(q)) + h*dirk_f(j, k, l, qbmm_idx%rs(q), slot))**3
-        end do
-        a = 4._wp/3._wp*pi*a/(dirk_b(j, k, l, eqn_idx%n) + h*dirk_f(j, k, l, eqn_idx%n, slot))**2
-
-    end function f_cons_dirk_void
-
     !> One implicit stage from the base B: a backward-Euler step of size h, then its derivative F_slot = (Y - B)/h
     impure subroutine s_cons_dirk_stage(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, h, slot, converged)
 
@@ -2681,7 +2746,7 @@ contains
         logical, intent(out)                                                                       :: converged
         integer                                                                                    :: i, j, k, l
 
-        if (bubbles_euler) call s_cons_face_excess(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, h)
+        if (carry_uf) call s_cons_face_excess(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, h)
 
         ! The explicit sources (viscous and capillary-stress fluxes, see s_cons_keep_source) join the stage's base
 
@@ -2702,7 +2767,7 @@ contains
         $:END_GPU_PARALLEL_LOOP()
         call s_populate_variables_buffers(bc_type, q_cons_vf, pb_in, mv_in, q_T_sf)
         call s_cons_stage(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, h, converged)
-        if (bubbles_euler) call s_cons_face_rate(h, slot)
+        if (carry_uf) call s_cons_face_rate(h, slot)
 
         $:GPU_PARALLEL_LOOP(collapse=4, private='[i, j, k, l]', copyin='[h, slot]')
         do i = 1, sys_size
@@ -2756,7 +2821,7 @@ contains
             end do
         end do
         $:END_GPU_PARALLEL_LOOP()
-        if (bubbles_euler) then
+        if (carry_uf) then
             $:GPU_PARALLEL_LOOP(collapse=4, private='[i, j, k, l]')
             do i = 1, num_dims
                 do l = lbound(dirk_uf, 3), p
@@ -2816,7 +2881,10 @@ contains
         if (proj_cons) then
             @:DEALLOCATE(fq, cf, qb, cw, fq_var, src, dirk_y, dirk_b, dirk_f)
             if (bubbles_euler) then
-                @:DEALLOCATE(bub_r, dirk_uf)
+                @:DEALLOCATE(bub_r)
+            end if
+            if (carry_uf) then
+                @:DEALLOCATE(dirk_uf)
             end if
             if (proj_shock_diss > 0._wp) then
                 $:GPU_EXIT_DATA(detach='[v_line_sf(1)%sf]')
