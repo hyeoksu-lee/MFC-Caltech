@@ -1618,13 +1618,18 @@ contains
         logical                                                                                :: mix_lo, mix_hi
         integer                                                                                :: i, j, k, l, side
 
-        #:for WENO_DIR, COORDS in [(1, '{S}, k, l'), (2, 'j, {S}, l'), (3, 'j, k, {S}')]
+        ! is1_weno is the range along weno_dir
+
+        #:for WENO_DIR, COORDS, X_BND, Y_BND, Z_BND in &
+            [(1, '{S}, k, l', 'is1_weno', 'is2_weno', 'is3_weno'), &
+             (2, 'j, {S}, l', 'is2_weno', 'is1_weno', 'is3_weno'), &
+             (3, 'j, k, {S}', 'is3_weno', 'is2_weno', 'is1_weno')]
             #:set SF = lambda offs: COORDS.format(S = ('j', 'k', 'l')[WENO_DIR - 1] + offs)
             if (weno_dir == ${WENO_DIR}$) then
                 $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, side, a, s_a, a_f, r_c, s_r, mix_lo, mix_hi]')
-                do l = is3_weno%beg, is3_weno%end
-                    do k = is2_weno%beg, is2_weno%end
-                        do j = is1_weno%beg, is1_weno%end
+                do l = ${Z_BND}$%beg, ${Z_BND}$%end
+                    do k = ${Y_BND}$%beg, ${Y_BND}$%end
+                        do j = ${X_BND}$%beg, ${X_BND}$%end
                             #:for Q in [-2, -1, 0, 1, 2]
                                 a(${Q}$) = v_rs_weno(${SF(' + (' + str(Q) + ')')}$, eqn_idx%adv%beg)
                             #:endfor
