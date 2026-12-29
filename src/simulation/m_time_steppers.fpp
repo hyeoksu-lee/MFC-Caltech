@@ -33,7 +33,7 @@ module m_time_steppers
     use m_thermochem, only: num_species
     use m_body_forces
     use m_projection, only: s_projection_apply, s_projection_dt_begin, s_cons_dirk_begin, s_cons_dirk_base, s_cons_dirk_stage, &
-        & s_cons_dirk_restore, s_cons_dirk_accept, s_cons_keep_source, cons_rejected
+        & s_cons_dirk_restore, s_cons_dirk_accept, s_cons_keep_source, cons_rejected, bub_short, bub_guard, bub_dt_min
     use m_stage_hooks, only: s_stage_hooks_pre_ib, s_stage_hooks_post_ib
     use m_derived_variables
     use m_constants, only: model_eqns_6eq, time_stepper_rk1, time_stepper_rk2, time_stepper_rk3, dflt_T_guess
@@ -732,14 +732,15 @@ contains
         call s_cons_keep_source(rhs_vf)
         do
             call s_cons_dirk_begin(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf)
-            call s_proj_cons_substep(t_step, converged)
+            call s_proj_cons_substep(t_step, dt <= bub_dt_min*dt_step, converged)
             ! Cover the step in smaller ones where the implicit velocity would empty a cell or the iteration does not converge
             if (dt > merge(1.e-3_wp, 1.e-2_wp, cons_rejected)*dt_step .and. .not. converged) then
                 proj_cons_retakes = proj_cons_retakes + 1
                 call s_cons_dirk_restore(q_cons_ts(1)%vf)
                 dt = 0.5_wp*dt
             else
-                if (cons_rejected) call s_mpi_abort('proj_cons: transport CFL above 1 even at a thousandth of dt')
+                if (cons_rejected) call s_mpi_abort('proj_cons: transport CFL above 1, or bubbles filling a cell, even at a ' &
+                    & // 'thousandth of dt')
                 if (.not. converged .and. proc_rank == 0) print '(A,I0)', 'proj_cons: pressure iteration not converged, step ', &
                     & t_step
                 call s_cons_dirk_accept()
@@ -758,9 +759,10 @@ contains
     end subroutine s_proj_cons_step
 
     !> One TR-BDF2 or backward-Euler step of size dt from the state kept by s_cons_dirk_begin. Its last derivative is in slot 3
-    impure subroutine s_proj_cons_substep(t_step, converged)
+    impure subroutine s_proj_cons_substep(t_step, bub_damp, converged)
 
         integer, intent(in)  :: t_step
+        logical, intent(in)  :: bub_damp  !< Take bubbles that collapse too fast for the stages with backward Euler
         logical, intent(out) :: converged
         real(wp)             :: d, w
         integer              :: s
@@ -772,8 +774,10 @@ contains
             do s = 2, 3
                 call s_cons_dirk_base(q_cons_ts(1)%vf, merge(d, w, s == 2), merge(0._wp, w, s == 2), d*dt, s - 1)
                 call s_cons_rhs(t_step)
+                bub_guard = .true.
                 call s_cons_dirk_stage(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, d*dt, s, converged)
-                if (cons_rejected) return
+                bub_guard = .false.
+                if (cons_rejected .and. .not. (bub_short .and. bub_damp)) return
                 if (.not. converged) exit
             end do
             if (converged) return

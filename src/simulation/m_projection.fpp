@@ -28,7 +28,8 @@ module m_projection
 
     private; public :: s_initialize_projection_module, s_projection_rhs, s_projection_face_props, s_projection_heat, &
         & s_projection_apply, s_projection_dt_begin, s_finalize_projection_module, s_cons_dirk_begin, s_cons_dirk_base, &
-        & s_cons_dirk_stage, s_cons_dirk_restore, s_cons_dirk_accept, s_cons_keep_source, cons_rejected
+        & s_cons_dirk_stage, s_cons_dirk_restore, s_cons_dirk_accept, s_cons_keep_source, cons_rejected, bub_short, bub_guard, &
+        & bub_dt_min
 
     real(wp), allocatable, dimension(:,:,:,:) :: u_face             !< face velocity; index j is the face between cells j and j+1
     real(wp), allocatable, dimension(:,:,:,:) :: u0_face            !< the face velocity that transported the current stage
@@ -97,6 +98,9 @@ module m_projection
     integer, parameter                               :: diss_max_iter = 500
     $:GPU_DECLARE(create='[v_line, v_line_sf, line, cf_kd, diss_reach]')
     logical :: cons_rejected  !< the last proj_cons stage stopped early and its step needs a smaller dt (see s_cons_check)
+    logical :: bub_short  !< rejected because a bubble collapses or rebounds too fast for a TR-BDF2 stage (bub_guard)
+    logical :: bub_guard = .false.  !< the stage is one of TR-BDF2
+    real(wp), parameter :: bub_dt_min = 1._wp/16._wp  !< split a step for that down to this fraction; then use backward Euler
     !> proj_cons TR-BDF2: y_n, the stage base and the stage derivatives (slot 1: F_1, which is F_3 of the step before; slot 2: F_2;
     !! slot 3: F_3, moved to slot 1 when the step is accepted)
     real(wp), allocatable, dimension(:,:,:,:)   :: dirk_y, dirk_b
@@ -2125,13 +2129,17 @@ contains
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
         type(integer_field), dimension(1:num_dims,1:2), intent(in) :: bc_type
         real(wp), intent(in) :: h
-        real(wp) :: nbub, nliq, rho, alf, pres, rc, vc, r, v, dr, g, dg, dp, r3, r3v2, r3pb, drdp, dvdp, void, bad, bad_glb, tol
+        real(wp) :: nbub, nliq, rho, alf, pres, rc, vc, r, v, dr, g, dg, dp, r3, r3v2, r3pb, drdp, dvdp, void, lo, hi, rn, tol
+        real(wp) :: bad, short, bad_glb, short_glb
+        logical :: active
         integer :: j, k, l, q, it
 
         tol = sqrt(epsilon(1._wp))
         bad = 0._wp
+        short = 0._wp
         $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, q, it, nbub, nliq, rho, alf, pres, rc, vc, r, v, dr, g, dg, dp, r3, &
-                            & r3v2, r3pb, drdp, dvdp, void]', reduction='[[bad]]', reductionOp='[max]', copyin='[h, tol]')
+                            & r3v2, r3pb, drdp, dvdp, void, lo, hi, rn, active]', reduction='[[bad, short]]', &
+                            & reductionOp='[max]', copyin='[h, tol, bub_guard]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
@@ -2144,25 +2152,45 @@ contains
                     r3v2 = 0._wp
                     r3pb = 0._wp
                     dvdp = 0._wp
+                    ! Void fraction of the transported bubbles; the base's own, alf, can be clipped in a fast collapse
+                    void = 0._wp
+                    $:GPU_LOOP(parallelism='[seq]')
+                    do q = 1, nb
+                        void = void + weight(q)*max(real(q_cons_vf(qbmm_idx%rs(q))%sf(j, k, l), wp)/nbub, 0._wp)**3
+                    end do
+                    active = 4._wp/3._wp*pi*nliq*void >= small_alf
                     $:GPU_LOOP(parallelism='[seq]')
                     do q = 1, nb
                         rc = real(q_cons_vf(qbmm_idx%rs(q))%sf(j, k, l), wp)/nbub
                         vc = real(q_cons_vf(qbmm_idx%vs(q))%sf(j, k, l), wp)/nbub
                         r = rc
                         v = vc
+                        ! The base of a TR-BDF2 stage extrapolates past a collapse (little or negative radius left) or a rebound
+                        rn = dirk_y(j, k, l, qbmm_idx%rs(q))/dirk_y(j, k, l, eqn_idx%n)
+                        if (bub_guard .and. .not. (rc >= 0.5_wp*rn .and. h*abs(vc) <= rn)) short = 1._wp
                         ! As in the explicit solver, bubbles below small_alf are passive
-                        if (alf >= small_alf) then
-                            ! Newton on r = rc + h v(r), v = vc + h acc(r, v), with difference quotients of acc
+                        if (active) then
+                            ! Newton on r = rc + h v(r), v = vc + h acc(r, v), with difference quotients of acc. The defect rises
+                            ! from -inf (gas pressure) to inf with r, so bisection brackets a root where Newton leaves (lo, hi)
                             r = bub_r(j, k, l, q)
                             dr = huge(1._wp)
                             dg = 1._wp
+                            lo = 0._wp
+                            hi = huge(1._wp)
                             $:GPU_LOOP(parallelism='[seq]')
                             do it = 1, bub_max_iter
                                 g = f_cons_bub_defect(r, rc, vc, h, nliq, rho, pres, alf, q)
+                                if (g < 0._wp) then
+                                    lo = r
+                                else
+                                    hi = r
+                                end if
                                 dr = tol*r
                                 dg = (f_cons_bub_defect(r + dr, rc, vc, h, nliq, rho, pres, alf, q) - g)/dr
-                                dr = -g/dg
-                                r = max(r + min(dr, r), 0.5_wp*r)
+                                dr = min(max(-g/dg, -0.5_wp*r), r)
+                                if (.not. (dg > 0._wp .and. r + dr >= lo .and. r + dr <= hi)) dr = min(0.5_wp*(lo + hi), &
+                                    & 2._wp*r) - r
+                                r = r + dr
                                 if (abs(dr) <= tol*r) exit
                             end do
                             if (.not. (abs(dr) <= tol*r .and. dg > 0._wp)) bad = 1._wp
@@ -2184,13 +2212,15 @@ contains
                     cw(j, k, l, cw_vnew) = void
                     cw(j, k, l, cw_dvdp) = min(dvdp, 0._wp)
                     p_solved(j, k, l) = real((1._wp - void)*pres, stp)
-                    if (alf >= small_alf) p_solved(j, k, l) = real((1._wp - void)*pres + void*(r3pb + rho*r3v2)/r3, stp)
+                    if (active) p_solved(j, k, l) = real((1._wp - void)*pres + void*(r3pb + rho*r3v2)/r3, stp)
                 end do
             end do
         end do
         $:END_GPU_PARALLEL_LOOP()
         call s_mpi_allreduce_max(bad, bad_glb)
-        cons_rejected = bad_glb > 0._wp
+        call s_mpi_allreduce_max(short, short_glb)
+        bub_short = short_glb > 0._wp
+        cons_rejected = bad_glb > 0._wp .or. bub_short
         call s_populate_scalar_buffers(bc_type, p_solved_sf)
         if (any(has_pres_out)) call s_pout_ghosts()
 

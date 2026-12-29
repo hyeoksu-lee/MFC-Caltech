@@ -3406,6 +3406,12 @@ def list_cases() -> typing.List[TestCaseBuilder]:
                     fractions = {"alpha(1)": liquid, "alpha(2)": resolved, "alpha(3)": void, "alpha_rho(1)": liquid, "alpha_rho(2)": 1e-3 * resolved, "alpha_rho(3)": 0.0}
                     gas.update({f"patch_icpp({i})%{k}": v for k, v in fractions.items()})
                 cases.append(define_case_d(stack, ["proj_cons=T", "Resolved Gas"], gas))
+                if len(dim_info[0]) == 1:
+                    # Violent collapse: the steps are too long for the bubbles, whose radius must stay positive
+                    collapse = {"nb": 1, "polydisperse": "F", "bubble_model": 3, "proj_bub_cg": 1.24, "bub_pp%mu_l": 1e-5, "patch_icpp(2)%pres": 20.0, "m": 99, "dt": 2e-2, "x_domain%end": 30.0}
+                    for i, (x, length) in enumerate([(1.5, 3.0), (13.5, 21.0), (27.0, 6.0)], 1):
+                        collapse.update({f"patch_icpp({i})%x_centroid": x, f"patch_icpp({i})%length_x": length})
+                    cases.append(define_case_d(stack, ["proj_cons=T", "Resolved Gas", "Bubble Collapse"], {**gas, **collapse}))
                 if len(dim_info[0]) == 2:
                     cases.append(define_case_d(stack, ["proj_cons=T", "Resolved Gas", "Viscous", "2 MPI Ranks"], {**gas, **viscous, "fluid_pp(2)%Re(1)": 1.0e6}, ppn=2))
 
