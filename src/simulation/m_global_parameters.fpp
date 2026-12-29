@@ -315,6 +315,7 @@ module m_global_parameters
 
     integer  :: proj_pcg_iters = 0       !< Pressure-solve iterations of the last time step, summed over its stages
     real(wp) :: proj_pcg_res = 0._wp     !< Largest final pressure-solve residual of the last time step, relative to its initial one
+    integer  :: proj_cons_retakes = 0    !< proj_cons steps retaken with half the dt or less, over the run
     integer  :: proj_cons_fallbacks = 0  !< proj_cons TR-BDF2 steps retaken with backward Euler, over the run
 
     !> @name lagrangian subgrid bubble parameters
@@ -572,6 +573,7 @@ contains
         proj_eta = 1.e-2_wp
         proj_cell_tol = 1.e-6_wp
         proj_shock_jump = 0._wp
+        proj_shock_diss = 0._wp
         proj_newton_max = 15
         proj_cons_order = 2
         weno_mix_muscl = .false.

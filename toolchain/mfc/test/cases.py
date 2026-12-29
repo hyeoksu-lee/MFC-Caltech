@@ -1513,6 +1513,7 @@ def list_cases() -> typing.List[TestCaseBuilder]:
         cases.append(define_case_d(stack, "proj_cons=T", cons))
         cases.append(define_case_d(stack, ["proj_cons=T", "proj_cons_order=1"], {**cons, "proj_cons_order": 1}))
         cases.append(define_case_d(stack, ["proj_cons=T", "proj_shock_jump=0.01"], {**cons, "proj_shock_jump": 0.01}))
+        cases.append(define_case_d(stack, ["proj_cons=T", "proj_shock_diss=1e-4"], {**cons, "proj_shock_diss": 1e-4}, override_tol=1e-10))
         cases.append(define_case_d(stack, ["proj_cons=T", "Walls"], {**cons, **get_bc_mods(-2, dim_info)}))
         if len(dim_info[0]) > 1:
             cases.append(define_case_d(stack, ["proj_cons=T", "weno_mix_muscl=T"], {**cons, **SHARP_IC, "weno_mix_muscl": "T", "mp_weno": "T"}))

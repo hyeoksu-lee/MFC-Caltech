@@ -33,7 +33,7 @@ module m_time_steppers
     use m_thermochem, only: num_species
     use m_body_forces
     use m_projection, only: s_projection_apply, s_projection_dt_begin, s_cons_dirk_begin, s_cons_dirk_base, s_cons_dirk_stage, &
-        & s_cons_dirk_restore, s_cons_keep_source
+        & s_cons_dirk_restore, s_cons_dirk_accept, s_cons_keep_source, cons_rejected
     use m_stage_hooks, only: s_stage_hooks_pre_ib, s_stage_hooks_post_ib
     use m_derived_variables
     use m_constants, only: model_eqns_6eq, time_stepper_rk1, time_stepper_rk2, time_stepper_rk3, dflt_T_guess
@@ -719,25 +719,61 @@ contains
     !! ESDIRK whose explicit first stage reuses the last stage of the step before. Each implicit stage is a backward-Euler step of
     !! the projection from its base, with face states and explicit sources from the stage predictor. A TR-BDF2 stage that does not
     !! converge (the iteration can cycle at a strong shock) retakes the step as one backward-Euler stage, whose derivative is
-    !! F(y_n+1) for the next step
+    !! F(y_n+1) for the next step. A step whose transport CFL number exceeds 1, or that still does not converge, is retaken with
+    !! half the dt, until dt is covered
     impure subroutine s_proj_cons_step(t_step)
 
         integer, intent(in) :: t_step
-        real(wp)            :: d, w
-        integer             :: s
+        real(wp)            :: dt_step, left
         logical             :: converged
+
+        dt_step = dt
+        left = dt
+        call s_cons_keep_source(rhs_vf)
+        do
+            call s_cons_dirk_begin(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf)
+            call s_proj_cons_substep(t_step, converged)
+            ! Cover the step in smaller ones where the implicit velocity would empty a cell or the iteration does not converge
+            if (dt > merge(1.e-3_wp, 1.e-2_wp, cons_rejected)*dt_step .and. .not. converged) then
+                proj_cons_retakes = proj_cons_retakes + 1
+                call s_cons_dirk_restore(q_cons_ts(1)%vf)
+                dt = 0.5_wp*dt
+            else
+                if (cons_rejected) call s_mpi_abort('proj_cons: transport CFL above 1 even at a thousandth of dt')
+                if (.not. converged .and. proc_rank == 0) print '(A,I0)', 'proj_cons: pressure iteration not converged, step ', &
+                    & t_step
+                call s_cons_dirk_accept()
+                left = left - dt
+                if (left <= 1.e-10_wp*dt_step) exit
+                dt = min(dt, left)
+            end if
+            $:GPU_UPDATE(device='[dt]')
+            call s_cons_rhs(t_step)
+        end do
+        if (dt /= dt_step) then
+            dt = dt_step
+            $:GPU_UPDATE(device='[dt]')
+        end if
+
+    end subroutine s_proj_cons_step
+
+    !> One TR-BDF2 or backward-Euler step of size dt from the state kept by s_cons_dirk_begin. Its last derivative is in slot 3
+    impure subroutine s_proj_cons_substep(t_step, converged)
+
+        integer, intent(in)  :: t_step
+        logical, intent(out) :: converged
+        real(wp)             :: d, w
+        integer              :: s
 
         d = 1._wp - sqrt(2._wp)/2._wp
         w = sqrt(2._wp)/4._wp
-        call s_cons_keep_source(rhs_vf)
-        call s_cons_dirk_begin(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf)
         converged = .false.
         if (proj_cons_order == 2) then
             do s = 2, 3
                 call s_cons_dirk_base(q_cons_ts(1)%vf, merge(d, w, s == 2), merge(0._wp, w, s == 2), d*dt, s - 1)
                 call s_cons_rhs(t_step)
-                call s_cons_dirk_stage(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, d*dt, merge(2, 1, s == 2), &
-                                       & converged)
+                call s_cons_dirk_stage(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, d*dt, s, converged)
+                if (cons_rejected) return
                 if (.not. converged) exit
             end do
             if (converged) return
@@ -746,10 +782,9 @@ contains
             call s_cons_rhs(t_step)
         end if
         call s_cons_dirk_base(q_cons_ts(1)%vf, 0._wp, 0._wp, 0._wp, 0)
-        call s_cons_dirk_stage(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, dt, 1, converged)
-        if (.not. converged .and. proc_rank == 0) print '(A,I0)', 'proj_cons: pressure iteration not converged, step ', t_step
+        call s_cons_dirk_stage(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, dt, 3, converged)
 
-    end subroutine s_proj_cons_step
+    end subroutine s_proj_cons_substep
 
     !> Face states and explicit sources of the state in q_cons_ts(1), for a proj_cons stage
     impure subroutine s_cons_rhs(t_step)
