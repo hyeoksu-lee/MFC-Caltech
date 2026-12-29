@@ -404,6 +404,7 @@ CONSTRAINTS = {
     "proj_cell_tol": {"min": 0},
     "proj_shock_jump": {"min": 0},
     "proj_shock_diss": {"min": 0},
+    "proj_centered": {"min": 0, "max": 1},
     "proj_newton_max": {"min": 1},
     "proj_cons_order": {"choices": [1, 2], "value_labels": {1: "backward Euler", 2: "TR-BDF2"}},
     "proj_lag_corr": {"choices": [0, 1, 2], "value_labels": {0: "off", 1: "mass", 2: "mass and momentum"}},
@@ -883,6 +884,7 @@ def _load():
     _r("proj_cell_tol", REAL)
     _r("proj_shock_jump", REAL)
     _r("proj_shock_diss", REAL)
+    _r("proj_centered", REAL)
     _r("proj_max_acfl", REAL)
     _r("proj_mg_omega", REAL)
     _r("proj_mg_trunc", REAL)
@@ -1702,6 +1704,7 @@ _nv(
     "proj_cell_tol",
     "proj_shock_jump",
     "proj_shock_diss",
+    "proj_centered",
     "proj_newton_max",
     "proj_cons_order",
     "weno_mix_muscl",

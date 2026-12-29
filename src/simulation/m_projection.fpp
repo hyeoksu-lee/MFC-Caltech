@@ -1237,11 +1237,12 @@ contains
     !> Keep the face states of direction id; the face between cells j and j+1 has its left state in qL(j), right in qR(j+1)
     subroutine s_cons_store_faces(id, qL_prim_rs_vf, qR_prim_rs_vf, q_prim_vf)
 
-        integer, intent(in)                                                                 :: id
+        integer, intent(in) :: id
         real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qL_prim_rs_vf, qR_prim_rs_vf
-        type(scalar_field), dimension(sys_size), intent(in)                                 :: q_prim_vf
-        real(wp)                                                                            :: jump
-        integer                                                                             :: i, j, k, l, o
+        type(scalar_field), dimension(sys_size), intent(in) :: q_prim_vf
+        real(wp), dimension(0:2), parameter :: ctr_coef = [37._wp/60._wp, -8._wp/60._wp, 1._wp/60._wp]  !< 6th-order centered
+        real(wp) :: jump, th, uc
+        integer :: i, j, k, l, o
 
         #:for NORM_DIR, STENCIL_VAR, COORDS in &
                 [(1, 'j', '{STENCIL_IDX}, k, l'), &
@@ -1250,7 +1251,7 @@ contains
             #:set SV = STENCIL_VAR
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
             if (id == ${NORM_DIR}$) then
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, o, jump]')
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, o, jump, th, uc]', copyin='[ctr_coef]')
                 do l = face_bounds(3, ${NORM_DIR}$)%beg, face_bounds(3, ${NORM_DIR}$)%end
                     do k = face_bounds(2, ${NORM_DIR}$)%beg, face_bounds(2, ${NORM_DIR}$)%end
                         do j = face_bounds(1, ${NORM_DIR}$)%beg, face_bounds(1, ${NORM_DIR}$)%end
@@ -1273,6 +1274,20 @@ contains
                                     fq(j, k, l, i, 2, ${NORM_DIR}$) = qR_prim_rs_vf(${SF(' + 1')}$, fq_var(i))
                                 end if
                             end do
+                            if (proj_centered > 0._wp .and. .not. (jump > proj_shock_jump .and. proj_shock_jump > 0._wp)) then
+                                th = proj_centered*f_cons_smooth(q_prim_vf, j, k, l, ${NORM_DIR}$)
+                                $:GPU_LOOP(parallelism='[seq]')
+                                do i = num_fluids + 1, num_fluids + num_dims
+                                    uc = 0._wp
+                                    $:GPU_LOOP(parallelism='[seq]')
+                                    do o = 0, 2
+                                        uc = uc + ctr_coef(o)*real(q_prim_vf(fq_var(i))%sf(${SF(' - o')}$) + q_prim_vf(fq_var(i) &
+                                                           & )%sf(${SF(' + 1 + o')}$), wp)
+                                    end do
+                                    fq(j, k, l, i, 1, ${NORM_DIR}$) = (1._wp - th)*fq(j, k, l, i, 1, ${NORM_DIR}$) + th*uc
+                                    fq(j, k, l, i, 2, ${NORM_DIR}$) = (1._wp - th)*fq(j, k, l, i, 2, ${NORM_DIR}$) + th*uc
+                                end do
+                            end if
                             if (bubbles_euler) then
                                 ! Cell values where a reconstruction leaves a negative radius or number density, and the void
                                 ! fraction of the reconstructed bubbles, so that uniform bubbles stay uniform
@@ -1322,6 +1337,35 @@ contains
         a = merge(4._wp/3._wp*pi*fq(j, k, l, nfq, s, d)*a, -1._wp, ok)
 
     end function f_cons_face_void
+
+    !> 1 where the flow about face j+1/2 of direction dir is smooth, falling to 0 at a pressure jump per cell of 5% of |p| +
+    !! Pi/Gamma and at once where alpha changes across the face's four nearest cells
+    function f_cons_smooth(q_prim_vf, j, k, l, dir) result(th)
+
+        $:GPU_ROUTINE(function_name='f_cons_smooth', parallelism='[seq]', cray_inline=True)
+
+        type(scalar_field), dimension(sys_size), intent(in) :: q_prim_vf
+        integer, intent(in)                                 :: j, k, l, dir
+        real(wp)                                            :: th, gam, pinf, pa, pb, aa, ab
+        integer                                             :: o, x, y, z
+
+        x = merge(1, 0, dir == 1)
+        y = merge(1, 0, dir == 2)
+        z = merge(1, 0, dir == 3)
+        th = 1._wp
+        $:GPU_LOOP(parallelism='[seq]')
+        do o = -1, 1
+            pa = real(q_prim_vf(eqn_idx%E)%sf(j + o*x, k + o*y, l + o*z), wp)
+            pb = real(q_prim_vf(eqn_idx%E)%sf(j + (o + 1)*x, k + (o + 1)*y, l + (o + 1)*z), wp)
+            aa = real(q_prim_vf(eqn_idx%adv%beg)%sf(j + o*x, k + o*y, l + o*z), wp)
+            ab = real(q_prim_vf(eqn_idx%adv%beg)%sf(j + (o + 1)*x, k + (o + 1)*y, l + (o + 1)*z), wp)
+            call s_cons_mix(aa, gam, pinf)
+            th = min(th, 1._wp - abs(pb - pa)/max(5.e-2_wp*(min(abs(pa), abs(pb)) + pinf/gam), sgm_eps))
+            if (abs(ab - aa) > 1.e-3_wp) th = 0._wp
+        end do
+        th = max(th, 0._wp)
+
+    end function f_cons_smooth
 
     !> Relative pressure jump between two cells, |p_b - p_a| over the smaller |p|
     pure function f_cons_pjump(pa, pb) result(jump)
