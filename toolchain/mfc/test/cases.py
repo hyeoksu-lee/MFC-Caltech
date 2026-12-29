@@ -1514,6 +1514,7 @@ def list_cases() -> typing.List[TestCaseBuilder]:
         cases.append(define_case_d(stack, ["proj_cons=T", "proj_cons_order=1"], {**cons, "proj_cons_order": 1}))
         cases.append(define_case_d(stack, ["proj_cons=T", "proj_shock_jump=0.01"], {**cons, "proj_shock_jump": 0.01}))
         cases.append(define_case_d(stack, ["proj_cons=T", "proj_shock_diss=1e-4"], {**cons, "proj_shock_diss": 1e-4}, override_tol=1e-10))
+        cases.append(define_case_d(stack, ["proj_cons=T", "proj_centered=0.75"], {**cons, "proj_centered": 0.75}))
         cases.append(define_case_d(stack, ["proj_cons=T", "Walls"], {**cons, **get_bc_mods(-2, dim_info)}))
         if len(dim_info[0]) > 1:
             cases.append(define_case_d(stack, ["proj_cons=T", "weno_mix_muscl=T"], {**cons, **SHARP_IC, "weno_mix_muscl": "T", "mp_weno": "T"}))
@@ -3379,6 +3380,7 @@ def list_cases() -> typing.List[TestCaseBuilder]:
             cases.append(define_case_d(stack, "proj_cons=T", cons))
             if len(dim_info[0]) == 1:
                 cases.append(define_case_d(stack, ["proj_cons=T", "bubble_model=3"], {**cons, "bubble_model": 3}))
+                cases.append(define_case_d(stack, ["proj_cons=T", "bubble_model=3", "proj_bub_cg=1.24"], {**cons, "bubble_model": 3, "proj_bub_cg": 1.24}))
                 cases.append(define_case_d(stack, ["proj_cons=T", "proj_cons_order=1"], {**cons, "proj_cons_order": 1}))
             if len(dim_info[0]) == 2:
                 viscous = {**get_bc_mods(-16, dim_info), "viscous": "T", "fluid_pp(1)%Re(1)": 1.0e3}
@@ -3386,13 +3388,23 @@ def list_cases() -> typing.List[TestCaseBuilder]:
                 cases.append(define_case_d(stack, ["proj_cons=T", "2 MPI Ranks"], cons, ppn=2))
             if len(dim_info[0]) <= 2:
                 # A resolved gas (fluid 2, patch 2) under pressure next to the bubbly liquid; slot 3 is the void
-                gas = {**cons, "num_fluids": 3, "weno_mix_muscl": "T", "mp_weno": "T", "ic_eps": 1e-4, "fluid_pp(2)%gamma": 2.5, "fluid_pp(2)%eos": "stiffened_gas", "fluid_pp(2)%pi_inf": 0.0}
+                gas = {
+                    **cons,
+                    "num_fluids": 3,
+                    "dt": 2e-3,
+                    "weno_mix_muscl": "T",
+                    "mp_weno": "T",
+                    "ic_eps": 1e-4,
+                    "fluid_pp(2)%gamma": 2.5,
+                    "fluid_pp(2)%eos": "stiffened_gas",
+                    "fluid_pp(2)%pi_inf": 0.0,
+                }
                 for i, (liquid, resolved, void) in enumerate([(0.96, 1e-6, 0.04), (1e-6, 1 - 1.1e-6, 1e-7), (0.96, 1e-6, 0.04)], 1):
                     fractions = {"alpha(1)": liquid, "alpha(2)": resolved, "alpha(3)": void, "alpha_rho(1)": liquid, "alpha_rho(2)": 1e-3 * resolved, "alpha_rho(3)": 0.0}
                     gas.update({f"patch_icpp({i})%{k}": v for k, v in fractions.items()})
                 cases.append(define_case_d(stack, ["proj_cons=T", "Resolved Gas"], gas))
                 if len(dim_info[0]) == 2:
-                    cases.append(define_case_d(stack, ["proj_cons=T", "Resolved Gas", "Viscous", "2 MPI Ranks"], {**gas, **viscous}, ppn=2))
+                    cases.append(define_case_d(stack, ["proj_cons=T", "Resolved Gas", "Viscous", "2 MPI Ranks"], {**gas, **viscous, "fluid_pp(2)%Re(1)": 1.0e6}, ppn=2))
 
             stack.push("", {"acoustic_source": "T"})
 

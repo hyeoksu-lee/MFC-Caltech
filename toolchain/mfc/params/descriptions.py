@@ -226,6 +226,8 @@ DESCRIPTIONS = {
     "proj_cell_tol": "proj_cons: relative floor of the cell-wise convergence test, on |p| + Pi/Gamma",
     "proj_newton_max": "proj_cons: most pressure solves per stage",
     "proj_shock_jump": "proj_cons: first-order face states where a neighbouring relative pressure jump exceeds this; 0 off",
+    "proj_bub_cg": "proj_cons: bubble interaction in the Rayleigh-Plesset equation, C in 2 R/d = C alpha^(1/3) (1.24: cubic array); 0 off",
+    "proj_centered": "proj_cons: share (0 to 1) of the centered interpolation in the transported velocity, away from interfaces and shocks",
     "proj_shock_diss": "proj_cons: implicit acoustic dissipation at pressure jumps per cell above this times |p| + Pi/Gamma; 0 off",
     "weno_mix_muscl": "Two fluids, or bubbly liquid and gas: van Leer MUSCL for alpha and the partial densities at faces next to a mixture cell, WENO elsewhere",
     "proj_cons_order": "proj_cons time stepping: 1 backward Euler, 2 TR-BDF2 (second order, L-stable)",

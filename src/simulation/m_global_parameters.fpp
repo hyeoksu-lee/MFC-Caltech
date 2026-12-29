@@ -574,6 +574,8 @@ contains
         proj_cell_tol = 1.e-10_wp
         proj_shock_jump = 0._wp
         proj_shock_diss = 0._wp
+        proj_centered = 0._wp
+        proj_bub_cg = 0._wp
         proj_newton_max = 15
         proj_cons_order = 2
         weno_mix_muscl = .false.

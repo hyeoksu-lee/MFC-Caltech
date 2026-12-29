@@ -2174,8 +2174,9 @@ class CaseValidator:
                         self.prohibit(weno_order == 1 and not weno_avg, f"weno_order = 1 without weno_avg does not support fluid_pp({i})%Re({j})")
                     self.prohibit(not viscous, f"Re({j}) is specified, but viscous is not set to true")
 
-            # Check Re(1) requirement
-            self.prohibit(Re1 is None and viscous, f"viscous is set to true, but fluid_pp({i})%Re(1) is not specified")
+            # Check Re(1) requirement. Slot 3 of a resolved gas next to bubbly liquid is the void, not a fluid
+            void = i == 3 and num_fluids == 3 and self.get("bubbles_euler", "F") == "T"
+            self.prohibit(Re1 is None and viscous and not void, f"viscous is set to true, but fluid_pp({i})%Re(1) is not specified")
 
         # weno_Re_flux requires viscous
         weno_Re_flux = self.get("weno_Re_flux", "F") == "T"
@@ -2316,7 +2317,7 @@ class CaseValidator:
 
     def check_projection_simulation(self):
         """Checks all-Mach pressure projection constraints"""
-        for param in ["proj_shock_jump", "proj_shock_diss"]:
+        for param in ["proj_shock_jump", "proj_shock_diss", "proj_centered", "proj_bub_cg"]:
             self.prohibit((self.get(param) or 0) > 0 and self.get("proj_cons", "F") != "T", f"{param} requires proj_cons")
         if self.get("proj_method", "F") != "T":
             self.prohibit(self.get("proj_woods_modulus", "F") == "T", "proj_woods_modulus requires proj_method")
@@ -2382,6 +2383,7 @@ class CaseValidator:
             self.prohibit(self.get("adv_n", "F") != "T", "proj_cons with bubbles_euler requires adv_n = T")
             self.prohibit(self.get("polytropic", "T") != "T", "proj_cons with bubbles_euler requires polytropic = T")
             self.prohibit(self.get("bubble_model") not in (2, 3), "proj_cons with bubbles_euler requires bubble_model = 2 or 3")
+            self.prohibit((self.get("proj_bub_cg") or 0) > 0 and self.get("bubble_model") != 3, "proj_bub_cg requires bubble_model = 3 (Rayleigh-Plesset)")
             for flag in ("qbmm", "adap_dt", "surface_tension"):
                 self.prohibit(self.get(flag, "F") == "T", f"proj_cons with bubbles_euler does not support {flag} = T")
         else:

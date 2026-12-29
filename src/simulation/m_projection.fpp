@@ -1253,11 +1253,12 @@ contains
     !> Keep the face states of direction id; the face between cells j and j+1 has its left state in qL(j), right in qR(j+1)
     subroutine s_cons_store_faces(id, qL_prim_rs_vf, qR_prim_rs_vf, q_prim_vf)
 
-        integer, intent(in)                                                                 :: id
+        integer, intent(in) :: id
         real(wp), dimension(idwbuff(1)%beg:,idwbuff(2)%beg:,idwbuff(3)%beg:,1:), intent(in) :: qL_prim_rs_vf, qR_prim_rs_vf
-        type(scalar_field), dimension(sys_size), intent(in)                                 :: q_prim_vf
-        real(wp)                                                                            :: jump, void, a
-        integer                                                                             :: i, j, k, l, o
+        type(scalar_field), dimension(sys_size), intent(in) :: q_prim_vf
+        real(wp), dimension(0:2), parameter :: ctr_coef = [37._wp/60._wp, -8._wp/60._wp, 1._wp/60._wp]  !< 6th-order centered
+        real(wp) :: jump, th, uc, void, a
+        integer :: i, j, k, l, o
 
         #:for NORM_DIR, STENCIL_VAR, COORDS in &
                 [(1, 'j', '{STENCIL_IDX}, k, l'), &
@@ -1266,7 +1267,7 @@ contains
             #:set SV = STENCIL_VAR
             #:set SF = lambda offs: COORDS.format(STENCIL_IDX = SV + offs)
             if (id == ${NORM_DIR}$) then
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, o, jump, void, a]')
+                $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, o, jump, th, uc, void, a]', copyin='[ctr_coef]')
                 do l = face_bounds(3, ${NORM_DIR}$)%beg, face_bounds(3, ${NORM_DIR}$)%end
                     do k = face_bounds(2, ${NORM_DIR}$)%beg, face_bounds(2, ${NORM_DIR}$)%end
                         do j = face_bounds(1, ${NORM_DIR}$)%beg, face_bounds(1, ${NORM_DIR}$)%end
@@ -1289,6 +1290,20 @@ contains
                                     fq(j, k, l, i, 2, ${NORM_DIR}$) = qR_prim_rs_vf(${SF(' + 1')}$, fq_var(i))
                                 end if
                             end do
+                            if (proj_centered > 0._wp .and. .not. (jump > proj_shock_jump .and. proj_shock_jump > 0._wp)) then
+                                th = proj_centered*f_cons_smooth(q_prim_vf, j, k, l, ${NORM_DIR}$)
+                                $:GPU_LOOP(parallelism='[seq]')
+                                do i = num_fluids + 1, num_fluids + num_dims
+                                    uc = 0._wp
+                                    $:GPU_LOOP(parallelism='[seq]')
+                                    do o = 0, 2
+                                        uc = uc + ctr_coef(o)*real(q_prim_vf(fq_var(i))%sf(${SF(' - o')}$) + q_prim_vf(fq_var(i) &
+                                                           & )%sf(${SF(' + 1 + o')}$), wp)
+                                    end do
+                                    fq(j, k, l, i, 1, ${NORM_DIR}$) = (1._wp - th)*fq(j, k, l, i, 1, ${NORM_DIR}$) + th*uc
+                                    fq(j, k, l, i, 2, ${NORM_DIR}$) = (1._wp - th)*fq(j, k, l, i, 2, ${NORM_DIR}$) + th*uc
+                                end do
+                            end if
                             if (bubbles_euler) then
                                 ! Cell values where a reconstruction leaves a negative radius, number density or volume, and the
                                 ! void fraction of the reconstructed bubbles, so that uniform bubbles stay uniform
@@ -1343,6 +1358,35 @@ contains
         a = merge(4._wp/3._wp*pi*fq(j, k, l, nfq, s, d)*a, -1._wp, ok)
 
     end function f_cons_face_void
+
+    !> 1 where the flow about face j+1/2 of direction dir is smooth, falling to 0 at a pressure jump per cell of 5% of |p| +
+    !! Pi/Gamma and at once where a volume fraction changes across the face's four nearest cells
+    function f_cons_smooth(q_prim_vf, j, k, l, dir) result(th)
+
+        $:GPU_ROUTINE(function_name='f_cons_smooth', parallelism='[seq]', cray_inline=True)
+
+        type(scalar_field), dimension(sys_size), intent(in) :: q_prim_vf
+        integer, intent(in)                                 :: j, k, l, dir
+        real(wp)                                            :: th, gam, pinf, pa, pb, aa, ab, va, vb
+        integer                                             :: o, x, y, z
+
+        x = merge(1, 0, dir == 1)
+        y = merge(1, 0, dir == 2)
+        z = merge(1, 0, dir == 3)
+        th = 1._wp
+        $:GPU_LOOP(parallelism='[seq]')
+        do o = -1, 1
+            pa = real(q_prim_vf(eqn_idx%E)%sf(j + o*x, k + o*y, l + o*z), wp)
+            pb = real(q_prim_vf(eqn_idx%E)%sf(j + (o + 1)*x, k + (o + 1)*y, l + (o + 1)*z), wp)
+            call s_cons_volumes(q_prim_vf, j + o*x, k + o*y, l + o*z, aa, va)
+            call s_cons_volumes(q_prim_vf, j + (o + 1)*x, k + (o + 1)*y, l + (o + 1)*z, ab, vb)
+            call s_cons_mix(aa, va, gam, pinf)
+            th = min(th, 1._wp - abs(pb - pa)/max(5.e-2_wp*(min(abs(pa), abs(pb)) + pinf/gam), sgm_eps))
+            if (max(abs(ab - aa), abs(vb - va)) > 1.e-3_wp) th = 0._wp
+        end do
+        th = max(th, 0._wp)
+
+    end function f_cons_smooth
 
     !> Relative pressure jump between two cells, |p_b - p_a| over the smaller |p|
     pure function f_cons_pjump(pa, pb) result(jump)
@@ -2067,18 +2111,19 @@ contains
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
         type(integer_field), dimension(1:num_dims,1:2), intent(in) :: bc_type
         real(wp), intent(in) :: h
-        real(wp) :: nbub, rho, alf, pres, rc, vc, r, v, dr, g, dg, dp, r3, r3v2, r3pb, drdp, dvdp, void, bad, bad_glb, tol
+        real(wp) :: nbub, nliq, rho, alf, pres, rc, vc, r, v, dr, g, dg, dp, r3, r3v2, r3pb, drdp, dvdp, void, bad, bad_glb, tol
         integer :: j, k, l, q, it
 
         tol = sqrt(epsilon(1._wp))
         bad = 0._wp
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, q, it, nbub, rho, alf, pres, rc, vc, r, v, dr, g, dg, dp, r3, r3v2, &
-                            & r3pb, drdp, dvdp, void]', reduction='[[bad]]', reductionOp='[max]', copyin='[h, tol]')
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, q, it, nbub, nliq, rho, alf, pres, rc, vc, r, v, dr, g, dg, dp, r3, &
+                            & r3v2, r3pb, drdp, dvdp, void]', reduction='[[bad]]', reductionOp='[max]', copyin='[h, tol]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
                     nbub = real(q_cons_vf(eqn_idx%n)%sf(j, k, l), wp)
                     rho = real(q_cons_vf(1)%sf(j, k, l), wp)/(1._wp - cw(j, k, l, cw_anew))
+                    nliq = nbub/(1._wp - cw(j, k, l, cw_anew))
                     alf = cw(j, k, l, cw_vbase)/(1._wp - cw(j, k, l, cw_abase))
                     pres = cw(j, k, l, cw_pit)
                     r3 = 0._wp
@@ -2099,9 +2144,9 @@ contains
                             dg = 1._wp
                             $:GPU_LOOP(parallelism='[seq]')
                             do it = 1, bub_max_iter
-                                g = f_cons_bub_defect(r, rc, vc, h, rho, pres, alf, q)
+                                g = f_cons_bub_defect(r, rc, vc, h, nliq, rho, pres, alf, q)
                                 dr = tol*r
-                                dg = (f_cons_bub_defect(r + dr, rc, vc, h, rho, pres, alf, q) - g)/dr
+                                dg = (f_cons_bub_defect(r + dr, rc, vc, h, nliq, rho, pres, alf, q) - g)/dr
                                 dr = -g/dg
                                 r = max(r + min(dr, r), 0.5_wp*r)
                                 if (abs(dr) <= tol*r) exit
@@ -2110,8 +2155,8 @@ contains
                             bub_r(j, k, l, q) = r
                             v = (r - rc)/h
                             dp = 1.e-4_wp*max(abs(pres), Eu)
-                            g = f_cons_bub_defect(r, rc, vc, h, rho, pres, alf, q)
-                            drdp = -(f_cons_bub_defect(r, rc, vc, h, rho, pres + dp, alf, q) - g)/(dp*dg)
+                            g = f_cons_bub_defect(r, rc, vc, h, nliq, rho, pres, alf, q)
+                            drdp = -(f_cons_bub_defect(r, rc, vc, h, nliq, rho, pres + dp, alf, q) - g)/(dp*dg)
                             dvdp = dvdp + 4._wp*pi*nbub*weight(q)*r**2*drdp
                         end if
                         q_cons_vf(qbmm_idx%rs(q))%sf(j, k, l) = real(nbub*r, stp)
@@ -2137,18 +2182,26 @@ contains
 
     end subroutine s_cons_bubbles
 
-    !> Defect (r - rc)/h - vc - h r'' of a bubble's implicit step at radius r, with the radial acceleration of the bubble model
-    function f_cons_bub_defect(r, rc, vc, h, rho, pres, alf, q) result(g)
+    !> Defect (r - rc)/h - vc - h r'' of a bubble's implicit step at radius r, with the radial acceleration of the bubble model.
+    !! With proj_bub_cg > 0 its inertia is that of the liquid within half the distance d to the next bubble, a = 2 r/d (Seo, Lele
+    !! and Tryggvason 2010, Eq. 49): (1 - phi1) r r'' + 3/2 (1 - phi2) v^2 instead of r r'' + 3/2 v^2
+    function f_cons_bub_defect(r, rc, vc, h, nbub, rho, pres, alf, q) result(g)
 
         $:GPU_ROUTINE(function_name='f_cons_bub_defect', parallelism='[seq]', cray_inline=True)
 
-        real(wp), intent(in) :: r, rc, vc, h, rho, pres, alf
+        real(wp), intent(in) :: r, rc, vc, h, nbub, rho, pres, alf
         integer, intent(in)  :: q
-        real(wp)             :: g, v
+        real(wp)             :: g, v, a, acc
 
         v = (r - rc)/h
-        g = v - vc - h*f_rddot(rho, pres, r, v, R0(q), 0._wp, 0._wp, alf, f_isentrope_exponent(gammas(1)), &
-                               & f_isentrope_pressure(pi_infs(1), gammas(1)), 0._wp, 0._wp, 0._wp)
+        acc = f_rddot(rho, pres, r, v, R0(q), 0._wp, 0._wp, alf, f_isentrope_exponent(gammas(1)), &
+                      & f_isentrope_pressure(pi_infs(1), gammas(1)), 0._wp, 0._wp, 0._wp)
+        if (proj_bub_cg > 0._wp) then
+            ! The inertia left vanishes as the bubbles touch (a = 1)
+            a = min(proj_bub_cg*(4._wp/3._wp*pi*nbub)**(1._wp/3._wp)*r, 0.9_wp)
+            acc = (acc + 1.5_wp*(2._wp*a - 3._wp*a**3 + a**4)/(1._wp - a**3)*v**2/r)/(1._wp - 1.5_wp*(a - a**3)/(1._wp - a**3))
+        end if
+        g = v - vc - h*acc
 
     end function f_cons_bub_defect
 
