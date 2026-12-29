@@ -2549,10 +2549,11 @@ contains
 
     end subroutine s_cons_dirk_begin
 
-    !> Stage base B = y_n + dt (c1 F_1 + c2 F_2), alpha clipped into (0, 1). q_cons_vf gets the state the stage's face states are
-    !! reconstructed from: B, or with pred > 0 the predictor B + h F_pred (a cell whose predictor leaves the admissible set keeps
-    !! B). Velocity and pressure must be predicted too: at those of B, any upwind reconstruction is unstable above Mach 0.03 or so.
-    !! Their change is limited to pred_max of the sound speed and modulus: at a strong shock it could drive a trace mass negative
+    !> Stage base B = y_n + dt (c1 F_1 + c2 F_2), alpha (with bubbles, the void fraction of its n and n R) clipped into (0, 1).
+    !! q_cons_vf gets the state the stage's face states are reconstructed from: B, or with pred > 0 the predictor B + h F_pred (a
+    !! cell whose predictor leaves the admissible set keeps B). Velocity and pressure must be predicted too: at those of B, any
+    !! upwind reconstruction is unstable above Mach 0.03 or so. Their change is limited to pred_max of the sound speed and modulus:
+    !! at a strong shock it could drive a trace mass negative
     subroutine s_cons_dirk_base(q_cons_vf, c1, c2, h, pred)
 
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
@@ -2573,7 +2574,9 @@ contains
                     do i = 1, sys_size
                         dirk_b(j, k, l, i) = dirk_y(j, k, l, i) + dt*(c1*dirk_f(j, k, l, i, 1) + c2*dirk_f(j, k, l, i, 2))
                     end do
-                    a = min(max(dirk_b(j, k, l, eqn_idx%adv%beg), 1.e-12_wp), 1._wp - 1.e-12_wp)
+                    a = dirk_b(j, k, l, eqn_idx%adv%beg)
+                    if (bubbles_euler) a = f_cons_dirk_void(j, k, l, 0._wp, 1)
+                    a = min(max(a, 1.e-12_wp), 1._wp - 1.e-12_wp)
                     dirk_b(j, k, l, eqn_idx%adv%beg) = a
                     if (num_fluids > 1) dirk_b(j, k, l, eqn_idx%adv%beg + 1) = 1._wp - a
                     $:GPU_LOOP(parallelism='[seq]')
@@ -2594,7 +2597,7 @@ contains
                         r2 = 0._wp
                         if (num_fluids > 1) r2 = dirk_b(j, k, l, 2) + h*dirk_f(j, k, l, 2, pred)
                         a = dirk_b(j, k, l, eqn_idx%adv%beg) + h*dirk_f(j, k, l, eqn_idx%adv%beg, pred)
-                        ok = r1 >= 0._wp .and. r2 >= 0._wp .and. a > 0._wp .and. a < 1._wp
+                        ok = r1 >= 0._wp .and. r2 >= 0._wp .and. (bubbles_euler .or. (a > 0._wp .and. a < 1._wp))
                         if (bubbles_euler) then
                             ! Bubbles too fast for the step keep B
                             $:GPU_LOOP(parallelism='[seq]')
@@ -2602,6 +2605,8 @@ contains
                                 ok = ok .and. abs(h*dirk_f(j, k, l, qbmm_idx%rs(i), pred)) <= 0.5_wp*dirk_b(j, k, l, qbmm_idx%rs(i))
                             end do
                             ok = ok .and. abs(h*dirk_f(j, k, l, eqn_idx%n, pred)) <= 0.5_wp*dirk_b(j, k, l, eqn_idx%n)
+                            if (ok) a = f_cons_dirk_void(j, k, l, h, pred)
+                            ok = ok .and. a < 1._wp
                         end if
                         if (ok) then
                             q_cons_vf(1)%sf(j, k, l) = real(r1, stp)
@@ -2644,6 +2649,25 @@ contains
         $:END_GPU_PARALLEL_LOOP()
 
     end subroutine s_cons_dirk_base
+
+    !> Void fraction 4/3 pi n <R^3> of the state B + h F_slot, from its n and n R
+    function f_cons_dirk_void(j, k, l, h, slot) result(a)
+
+        $:GPU_ROUTINE(function_name='f_cons_dirk_void', parallelism='[seq]', cray_inline=True)
+
+        integer, intent(in)  :: j, k, l, slot
+        real(wp), intent(in) :: h
+        real(wp)             :: a
+        integer              :: q
+
+        a = 0._wp
+        $:GPU_LOOP(parallelism='[seq]')
+        do q = 1, nb
+            a = a + weight(q)*(dirk_b(j, k, l, qbmm_idx%rs(q)) + h*dirk_f(j, k, l, qbmm_idx%rs(q), slot))**3
+        end do
+        a = 4._wp/3._wp*pi*a/(dirk_b(j, k, l, eqn_idx%n) + h*dirk_f(j, k, l, eqn_idx%n, slot))**2
+
+    end function f_cons_dirk_void
 
     !> One implicit stage from the base B: a backward-Euler step of size h, then its derivative F_slot = (Y - B)/h
     impure subroutine s_cons_dirk_stage(q_cons_vf, bc_type, pb_in, mv_in, q_T_sf, h, slot, converged)
