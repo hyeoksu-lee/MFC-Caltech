@@ -2214,7 +2214,7 @@ contains
         integer :: j, k, l, d
 
         tol_eta = proj_eta
-        tol_cell = proj_cell_tol
+        tol_cell = max(proj_cell_tol, 10._wp*epsilon(1._wp))
         dgam = mix_gam(1) - mix_gam(2)
         dpi = mix_pi(1) - mix_pi(2)
         g1 = 0._wp
@@ -2550,21 +2550,22 @@ contains
     end subroutine s_cons_dirk_begin
 
     !> Stage base B = y_n + dt (c1 F_1 + c2 F_2), alpha clipped into (0, 1). q_cons_vf gets the state the stage's face states are
-    !! reconstructed from: B, or with pred > 0 the predictor B + h F_pred for the partial densities and alpha at the pressure of B
-    !! (a cell whose predictor leaves the admissible set keeps B). The velocity is that of B, or with explicit (viscous or
-    !! capillary) sources the predictor's, which they need to be second order; at a strong shock it can drive a trace mass negative
-    !! with WENO
+    !! reconstructed from: B, or with pred > 0 the predictor B + h F_pred (a cell whose predictor leaves the admissible set keeps
+    !! B). Velocity and pressure must be predicted too: at those of B, any upwind reconstruction is unstable above Mach 0.03 or so.
+    !! Their change is limited to pred_max of the sound speed and modulus: at a strong shock it could drive a trace mass negative
     subroutine s_cons_dirk_base(q_cons_vf, c1, c2, h, pred)
 
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
         real(wp), intent(in)                                   :: c1, c2, h
         integer, intent(in)                                    :: pred
-        real(wp)                                               :: rho, ke, gam, pinf, pres, a, r1, r2
+        real(wp), parameter                                    :: pred_max = 0.03_wp
+        real(wp)                                               :: rho, ke, gam, pinf, pres, a, r1, r2, rc2, dv2, p_new, th
         integer                                                :: i, j, k, l
         logical                                                :: ok
 
         if (bubbles_euler) call s_cons_face_base(c1, c2)
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, rho, ke, gam, pinf, pres, a, r1, r2, ok]', copyin='[c1, c2, h, pred]')
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, rho, ke, gam, pinf, pres, a, r1, r2, rc2, dv2, p_new, th, ok]', &
+                            & copyin='[c1, c2, h, pred]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
@@ -2588,6 +2589,7 @@ contains
                         end do
                         call s_cons_mix(a, gam, pinf)
                         pres = (dirk_b(j, k, l, eqn_idx%E) - ke - pinf)/gam
+                        rc2 = max(gam*pres + pinf + pres, 0._wp)/gam
                         r1 = dirk_b(j, k, l, 1) + h*dirk_f(j, k, l, 1, pred)
                         r2 = 0._wp
                         if (num_fluids > 1) r2 = dirk_b(j, k, l, 2) + h*dirk_f(j, k, l, 2, pred)
@@ -2614,17 +2616,25 @@ contains
                                     q_cons_vf(i)%sf(j, k, l) = real(dirk_b(j, k, l, i) + h*dirk_f(j, k, l, i, pred), stp)
                                 end do
                             end if
+                            call s_cons_mix(a, gam, pinf)
+                            ke = 0._wp
+                            dv2 = 0._wp
+                            $:GPU_LOOP(parallelism='[seq]')
+                            do i = eqn_idx%mom%beg, eqn_idx%mom%end
+                                p_new = dirk_b(j, k, l, i) + h*dirk_f(j, k, l, i, pred)
+                                ke = ke + 0.5_wp*p_new**2/max(r1 + r2, sgm_eps)
+                                dv2 = dv2 + (p_new/max(r1 + r2, sgm_eps) - dirk_b(j, k, l, i)/rho)**2
+                            end do
+                            p_new = (dirk_b(j, k, l, eqn_idx%E) + h*dirk_f(j, k, l, eqn_idx%E, pred) - ke - pinf)/gam
+                            th = min(1._wp, pred_max*sqrt(rc2/max(rho*dv2, sgm_eps)), pred_max*rc2/max(abs(p_new - pres), sgm_eps))
+                            pres = pres + th*(p_new - pres)
                             ke = 0._wp
                             $:GPU_LOOP(parallelism='[seq]')
                             do i = eqn_idx%mom%beg, eqn_idx%mom%end
-                                if (viscous .or. surface_tension) then
-                                    q_cons_vf(i)%sf(j, k, l) = real(dirk_b(j, k, l, i) + h*dirk_f(j, k, l, i, pred), stp)
-                                else
-                                    q_cons_vf(i)%sf(j, k, l) = real(dirk_b(j, k, l, i)*(r1 + r2)/rho, stp)
-                                end if
+                                q_cons_vf(i)%sf(j, k, l) = real(th*(dirk_b(j, k, l, i) + h*dirk_f(j, k, l, i, &
+                                          & pred)) + (1._wp - th)*dirk_b(j, k, l, i)*(r1 + r2)/rho, stp)
                                 ke = ke + 0.5_wp*real(q_cons_vf(i)%sf(j, k, l), wp)**2/max(r1 + r2, sgm_eps)
                             end do
-                            call s_cons_mix(a, gam, pinf)
                             q_cons_vf(eqn_idx%E)%sf(j, k, l) = real(gam*pres + pinf + ke, stp)
                         end if
                     end if

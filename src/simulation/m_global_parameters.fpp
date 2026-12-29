@@ -571,7 +571,7 @@ contains
         proj_woods_modulus = .false.
         proj_cons = .false.
         proj_eta = 1.e-2_wp
-        proj_cell_tol = 1.e-6_wp
+        proj_cell_tol = 1.e-10_wp
         proj_shock_jump = 0._wp
         proj_shock_diss = 0._wp
         proj_newton_max = 15

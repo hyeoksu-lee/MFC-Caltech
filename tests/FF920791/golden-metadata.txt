@@ -1,10 +1,10 @@
-This file was created on 2026-12-29 08:00:20.953849.
+This file was created on 2026-12-29 09:35:49.585893.
 
 mfc.sh:
 
-    Invocation: test --only 621DD694 58B952D3 C78FE0A9 37EBC65E ADDCA111 2E0ACB42 FF920791 --generate -j 4
+    Invocation: test -j 4 --generate --only E8D0FA93 89945CEF 10E7B9B2 0345D52C 5D3C7F83 621DD694 58B952D3 C668D01B E46C970A B8CF86BC 361484C1 8566F05F 4BA8672D B69D4F62 8E73D095 37EBC65E ADDCA111 2E0ACB42 42EB39CA 18512DFE 1476A3DD 10F2FAB9 439D4A57 6B270BAC 8F19A46B B0A2FC05 FF920791
     Lock:       mpi=Yes & gpu=No & debug=No & reldebug=No & gcov=No & unified=No & single=No & mixed=No & fastmath=No
-    Git:        7a5d9ebdaa1d2b5fd86bc59795bb139dcaa708b9 on claude/project-thread-awfzcn (dirty)
+    Git:        f14a36cae0af9dec81aeece4e1982217ca376931 on claude/project-thread-9n5z4q (dirty)
 
 syscheck:
 
@@ -33,14 +33,14 @@ syscheck:
     
     Configuration Environment:
     
-        CC       : /usr/bin/cc
-        CXX      : /usr/bin/c++
-        FC       : /usr/bin/gfortran
+        CC       : 
+        CXX      : 
+        FC       : 
         OMPI_CC  : 
         OMPI_CXX : 
         OMPI_FC  : 
 
-simulation:
+pre_process:
 
     CMake Configuration:
     
@@ -49,8 +49,8 @@ simulation:
         C       : GNU v13.3.0 (/usr/bin/cc)
         Fortran : GNU v13.3.0 (/usr/bin/gfortran)
     
-        PRE_PROCESS   : OFF
-        SIMULATION    : ON
+        PRE_PROCESS   : ON
+        SIMULATION    : OFF
         POST_PROCESS  : OFF
         SYSCHECK      : OFF
         DOCUMENTATION : OFF
@@ -108,7 +108,7 @@ post_process:
         OMPI_CXX : 
         OMPI_FC  : 
 
-pre_process:
+simulation:
 
     CMake Configuration:
     
@@ -117,8 +117,8 @@ pre_process:
         C       : GNU v13.3.0 (/usr/bin/cc)
         Fortran : GNU v13.3.0 (/usr/bin/gfortran)
     
-        PRE_PROCESS   : ON
-        SIMULATION    : OFF
+        PRE_PROCESS   : OFF
+        SIMULATION    : ON
         POST_PROCESS  : OFF
         SYSCHECK      : OFF
         DOCUMENTATION : OFF
@@ -135,9 +135,9 @@ pre_process:
     
     Configuration Environment:
     
-        CC       : /usr/bin/cc
-        CXX      : /usr/bin/c++
-        FC       : /usr/bin/gfortran
+        CC       : 
+        CXX      : 
+        FC       : 
         OMPI_CC  : 
         OMPI_CXX : 
         OMPI_FC  : 
@@ -148,45 +148,45 @@ CPU:
     From lscpu
     Architecture:                            x86_64
     CPU op-mode(s):                          32-bit, 64-bit
-    Address sizes:                           52 bits physical, 57 bits virtual
+    Address sizes:                           46 bits physical, 48 bits virtual
     Byte Order:                              Little Endian
     CPU(s):                                  4
     On-line CPU(s) list:                     0-3
     Vendor ID:                               GenuineIntel
-    Model name:                              Intel(R) Xeon(R) Processor @ 2.10GHz
+    Model name:                              Intel(R) Xeon(R) Processor @ 2.80GHz
     CPU family:                              6
-    Model:                                   207
+    Model:                                   85
     Thread(s) per core:                      1
     Core(s) per socket:                      4
     Socket(s):                               1
-    Stepping:                                2
-    BogoMIPS:                                4200.00
-    Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault ssbd ibrs ibpb stibp ibrs_enhanced fsgsbase tsc_adjust bmi1 hle avx2 smep bmi2 erms invpcid rtm avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx_vnni avx512_bf16 wbnoinvd arat avx512vbmi umip avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq rdpid cldemote movdiri movdir64b fsrm md_clear serialize tsxldtrk amx_bf16 avx512_fp16 amx_tile amx_int8 arch_capabilities
+    Stepping:                                7
+    BogoMIPS:                                5600.00
+    Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault ssbd ibrs ibpb stibp ibrs_enhanced fsgsbase tsc_adjust bmi1 hle avx2 smep bmi2 erms invpcid rtm avx512f avx512dq rdseed adx smap clflushopt clwb avx512cd avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves arat umip avx512_vnni md_clear arch_capabilities
     Hypervisor vendor:                       KVM
     Virtualization type:                     full
-    L1d cache:                               192 KiB (4 instances)
+    L1d cache:                               128 KiB (4 instances)
     L1i cache:                               128 KiB (4 instances)
-    L2 cache:                                8 MiB (4 instances)
-    L3 cache:                                260 MiB (1 instance)
+    L2 cache:                                4 MiB (4 instances)
+    L3 cache:                                33 MiB (1 instance)
     NUMA node(s):                            1
     NUMA node0 CPU(s):                       0-3
     Vulnerability Gather data sampling:      Not affected
     Vulnerability Ghostwrite:                Not affected
-    Vulnerability Indirect target selection: Not affected
+    Vulnerability Indirect target selection: Mitigation; Aligned branch/return thunks
     Vulnerability Itlb multihit:             Not affected
     Vulnerability L1tf:                      Not affected
     Vulnerability Mds:                       Not affected
     Vulnerability Meltdown:                  Not affected
-    Vulnerability Mmio stale data:           Not affected
+    Vulnerability Mmio stale data:           Vulnerable: Clear CPU buffers attempted, no microcode; SMT Host state unknown
     Vulnerability Old microcode:             Not affected
     Vulnerability Reg file data sampling:    Not affected
-    Vulnerability Retbleed:                  Not affected
+    Vulnerability Retbleed:                  Mitigation; Enhanced IBRS
     Vulnerability Spec rstack overflow:      Not affected
     Vulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl
     Vulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization
     Vulnerability Spectre v2:                Mitigation; Enhanced / Automatic IBRS; IBPB conditional; PBRSB-eIBRS SW sequence; BHI Vulnerable
     Vulnerability Srbds:                     Not affected
     Vulnerability Tsa:                       Not affected
-    Vulnerability Tsx async abort:           Not affected
+    Vulnerability Tsx async abort:           Vulnerable: Clear CPU buffers attempted, no microcode; SMT Host state unknown
     Vulnerability Vmscape:                   Not affected
 
