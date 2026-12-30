@@ -3412,6 +3412,12 @@ def list_cases() -> typing.List[TestCaseBuilder]:
                     for i, (x, length) in enumerate([(1.5, 3.0), (13.5, 21.0), (27.0, 6.0)], 1):
                         collapse.update({f"patch_icpp({i})%x_centroid": x, f"patch_icpp({i})%length_x": length})
                     cases.append(define_case_d(stack, ["proj_cons=T", "Resolved Gas", "Bubble Collapse"], {**gas, **collapse}))
+                    # Liquid torn apart: its few nuclei open the cavity, not its trace of the resolved gas
+                    tension = {**collapse, "proj_bub_cg": 0.0, "patch_icpp(1)%vel(1)": -0.5, "patch_icpp(2)%vel(1)": 0.5, "patch_icpp(3)%vel(1)": 0.0, "patch_icpp(2)%pres": 1.0}
+                    for i, (x, length, liquid, resolved, void) in enumerate([(6.75, 13.5, 1.0, 1e-8, 1e-6), (20.25, 13.5, 1.0, 1e-8, 1e-6), (28.5, 3.0, 1e-6, 1 - 1.1e-6, 1e-7)], 1):
+                        tension.update({f"patch_icpp({i})%x_centroid": x, f"patch_icpp({i})%length_x": length, f"patch_icpp({i})%alpha(1)": liquid, f"patch_icpp({i})%alpha(2)": resolved})
+                        tension.update({f"patch_icpp({i})%alpha(3)": void, f"patch_icpp({i})%alpha_rho(1)": liquid, f"patch_icpp({i})%alpha_rho(2)": 1e-3 * resolved})
+                    cases.append(define_case_d(stack, ["proj_cons=T", "Resolved Gas", "Tension"], {**gas, **tension}))
                 if len(dim_info[0]) == 2:
                     cases.append(define_case_d(stack, ["proj_cons=T", "Resolved Gas", "Viscous", "2 MPI Ranks"], {**gas, **viscous, "fluid_pp(2)%Re(1)": 1.0e6}, ppn=2))
 

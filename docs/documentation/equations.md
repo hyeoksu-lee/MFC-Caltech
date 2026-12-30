@@ -569,7 +569,7 @@ where the resolved gas is at \f$p_l\f$ and \f$\rho_\ell = \alpha_1\rho_1/(1 - \a
 
 \f[E = \alpha_1\left(\Gamma_1 p_l + \Pi_1\right) + \alpha_g\left(\Gamma_2 p_l + \Pi_2\right) + \frac{1}{2}\rho\,|\mathbf{u}|^2, \qquad \alpha_1 = 1 - \alpha_g - \alpha_b\f]
 
-The radial equation takes \f$p_l\f$, \f$\rho_\ell\f$ and the void fraction of the bubbly liquid, \f$\alpha_b/(1 - \alpha_g)\f$. The liquid and the resolved gas follow their isentropes at the common \f$p_l\f$ (Kapila model). A step in which a bubble would lose more than half of its radius, or rebound by more than its radius, is split down to a sixteenth, and then taken with backward Euler.
+The radial equation takes \f$p_l\f$, \f$\rho_\ell\f$ and the void fraction of the bubbly liquid, \f$\alpha_b/(1 - \alpha_g)\f$. The liquid and the resolved gas follow their isentropes at the common \f$p_l\f$ (Kapila model). Neither density falls below 1% of its lowest initial value, so that traces of gas in a liquid under tension do not open a cavity in place of the bubbles. A step in which a bubble would lose more than half of its radius, or rebound by more than its radius, is split down to a sixteenth, and then taken with backward Euler.
 
 ### 6.2 Euler-Lagrange Bubbles (`bubbles_lagrange = .true.`) (\cite Maeda18)
 

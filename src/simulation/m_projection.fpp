@@ -74,6 +74,7 @@ module m_projection
     !! is the void), or absent if num_fluids = 1. The bubbles' gas holds no energy. a_idx: alpha of A. For A and B: Gamma, Pi, the
     !! isentropic exponent and the stiffened-gas pi
     integer                :: a_idx
+    integer, dimension(2)  :: mix_rho  !< partial densities of A and B
     real(wp), dimension(2) :: mix_gam, mix_pi, mix_g, mix_pik
     !> The face velocity is a state of its own (see s_cons_face_excess). It is less damped, and next to a resolved interface it
     !! rings
@@ -81,13 +82,15 @@ module m_projection
     real(wp), allocatable, dimension(:,:,:,:)   :: bub_r  !< bubble radii of the last iterate, where the next one starts
     real(wp), allocatable, dimension(:,:,:,:,:) :: dirk_uf  !< TR-BDF2 derivatives of the face velocity, slots as in dirk_f
     integer, parameter                          :: bub_max_iter = 60  !< most Newton iterations of one bubble's implicit step
-    $:GPU_DECLARE(create='[fq_b, cf_b, cf_ub, cf_du, fq_v, cf_vu, a_idx, mix_gam, mix_pi, mix_g, mix_pik, bub_r, dirk_uf, carry_uf]')
+    $:GPU_DECLARE(create='[fq_b, cf_b, cf_ub, cf_du, fq_v, cf_vu, a_idx, mix_gam, mix_pi, mix_g, mix_pik, mix_rho, bub_r, &
+                  & dirk_uf, carry_uf]')
     !> Explicit sources of the stage (viscous and capillary-stress fluxes) for the momenta and total energy
     real(wp), allocatable, dimension(:,:,:,:) :: src
-    real(wp)                                  :: p_floor  !< floor of p + pi_k in the phase isentropes and moduli
+    real(wp)                                  :: p_floor    !< floor of p + pi_k in the phase isentropes and moduli
+    real(wp), dimension(2)                    :: rho_floor  !< lowest densities the phase isentropes reach
     $:GPU_DECLARE(create='[fq, cf, qb, cw, fq_var, nfq, fq_p, fq_a, ncf, cf_ke, cf_u, cf_au, cf_pu, cf_hu, cf_pf, cf_uh, cf_wl]')
     $:GPU_DECLARE(create='[fq_c, cf_c, cf_w, cf_j, src]')
-    $:GPU_DECLARE(create='[p_floor]')
+    $:GPU_DECLARE(create='[p_floor, rho_floor]')
     !> proj_shock_diss: one velocity component with ghosts (the search direction, then the solution), and its line solve's scratch
     real(stp), allocatable, dimension(:,:,:), target :: v_line
     type(scalar_field), dimension(1)                 :: v_line_sf
@@ -1202,6 +1205,8 @@ contains
             mix_gam(i) = gammas(2)
             mix_pi(i) = pi_infs(2)
         end if
+        mix_rho = 1
+        if (num_fluids > 1) mix_rho(merge(1, 2, bubbles_euler)) = 2
         mix_g = 1._wp + 1._wp/mix_gam
         mix_pik = mix_pi/(mix_gam + 1._wp)
         ! Fluxes with the transport velocity w: partial densities, momenta, kinetic energy. Then, with the implicit velocity U:
@@ -1221,7 +1226,7 @@ contains
         diss_reach = min(4, buff_size - 1)
         $:GPU_UPDATE(device='[fq_var, nfq, fq_p, fq_a, ncf, cf_ke, cf_u, cf_au, cf_pu, cf_hu, cf_pf, cf_uh, cf_wl]')
         $:GPU_UPDATE(device='[fq_c, cf_c, cf_w, cf_j, cf_kd, diss_reach, fq_b, cf_b, cf_ub, cf_du, fq_v, cf_vu, a_idx, carry_uf]')
-        $:GPU_UPDATE(device='[mix_gam, mix_pi, mix_g, mix_pik]')
+        $:GPU_UPDATE(device='[mix_gam, mix_pi, mix_g, mix_pik, mix_rho]')
         @:ALLOCATE(fq(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end, 1:nfq, 1:2, &
                    & 1:num_dims))
         @:ALLOCATE(cf(idwbuff(1)%beg:idwbuff(1)%end, idwbuff(2)%beg:idwbuff(2)%end, idwbuff(3)%beg:idwbuff(3)%end, 1:ncf, &
@@ -1905,12 +1910,28 @@ contains
             end do
         end do
         $:END_GPU_PARALLEL_LOOP()
-        ! Floor of p + pi_k in the phase isentropes and moduli: 1% of the lowest initial pressure
+        ! Floor of p + pi_k in the phase isentropes and moduli: 1% of the lowest initial pressure, unless that is a tension. Floor
+        ! of each phase's density: 1% of its lowest initial value where it fills most of a cell
         if (p_floor < 0._wp) then
-            $:GPU_UPDATE(host='[cw]')
-            pres = minval(cw(:,:,:,cw_pbase))
-            call s_mpi_allreduce_min(1.e-2_wp*max(pres, sgm_eps), p_floor)
-            $:GPU_UPDATE(device='[p_floor]')
+            $:GPU_UPDATE(host='[cw, qb]')
+            call s_mpi_allreduce_max(maxval(cw(0:m,0:n,0:p,cw_pbase)), pres)
+            call s_mpi_allreduce_min(1.e-2_wp*max(minval(cw(0:m,0:n,0:p,cw_pbase)), 1.e-4_wp*pres, sgm_eps), p_floor)
+            rho_floor = sgm_eps
+            do i = 1, merge(2, 0, num_fluids > 1)
+                a = huge(a)
+                do l = 0, p
+                    do k = 0, n
+                        do j = 0, m
+                            v = cw(j, k, l, cw_abase)
+                            if (i == 2) v = 1._wp - v - cw(j, k, l, cw_vbase)
+                            if (v > 0.5_wp) a = min(a, qb(j, k, l, mix_rho(i))/v)
+                        end do
+                    end do
+                end do
+                call s_mpi_allreduce_min(a, v)
+                if (v < huge(v)) rho_floor(i) = 1.e-2_wp*v
+            end do
+            $:GPU_UPDATE(device='[p_floor, rho_floor]')
         end if
         $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l]')
         do l = 0, p
@@ -2371,7 +2392,7 @@ contains
         real(wp), intent(in) :: h
         real(wp), intent(out) :: excess
         real(wp) :: a_n, p_n, p_it, rho, ke, ke_n, div_u, div_au, v1, v2, p_adv, x1, x2, s1, s2, w1, w2, a, da, da_lin, mom_d
-        real(wp) :: v, v_n, dv, dv_lin, div_vu, dvdp, share
+        real(wp) :: v, v_n, dv, dv_lin, div_vu, dvdp, share, lim, dadp_a
         real(wp) :: gam, pinf, gam_n, pinf_n, dgam, dpi, res, bpc, vol, tol_eta, tol_cell, fcap, wcap, dadp
         integer :: j, k, l, d
 
@@ -2382,8 +2403,8 @@ contains
         excess = -huge(1._wp)
         $:GPU_PARALLEL_LOOP(collapse=3, private='[j, k, l, d, a_n, p_n, p_it, rho, ke, ke_n, div_u, div_au, v1, v2, p_adv, x1, &
                             & x2, s1, s2, w1, w2, a, da, da_lin, mom_d, gam, pinf, gam_n, pinf_n, res, bpc, vol, fcap, wcap, &
-                            & dadp, v, v_n, dv, dv_lin, div_vu, dvdp, share]', reduction='[[excess]]', reductionOp='[max]', &
-                            & copyin='[tol_eta, tol_cell, dgam, dpi]')
+                            & dadp, v, v_n, dv, dv_lin, div_vu, dvdp, share, lim, dadp_a]', reduction='[[excess]]', &
+                            & reductionOp='[max]', copyin='[tol_eta, tol_cell, dgam, dpi]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
@@ -2427,11 +2448,22 @@ contains
                     x2 = p_it + mix_pik(2)
                     s1 = sqrt(x1*x1 + 4._wp*p_floor**2)
                     s2 = sqrt(x2*x2 + 4._wp*p_floor**2)
-                    w1 = v1*(f_cons_hq(p_adv + mix_pik(1))/(0.5_wp*(x1 + s1)))**(1._wp/mix_g(1))
-                    w2 = v2*(f_cons_hq(p_adv + mix_pik(2))/(0.5_wp*(x2 + s2)))**(1._wp/mix_g(2))
+                    w1 = v1*(f_cons_hq(p_adv + mix_pik(1))/f_cons_hq(x1))**(1._wp/mix_g(1))
+                    w2 = v2*(f_cons_hq(p_adv + mix_pik(2))/f_cons_hq(x2))**(1._wp/mix_g(2))
+                    dadp = 1._wp/(mix_g(2)*s2)
+                    dadp_a = 1._wp/(mix_g(1)*s1)
+                    if (num_fluids > 1) then
+                        ! Traces of gas in a liquid under tension must not open a cavity
+                        lim = max(v1, real(q_cons_vf(mix_rho(1))%sf(j, k, l), wp)/rho_floor(1))
+                        if (w1 > lim) dadp_a = 0._wp
+                        w1 = min(w1, lim)
+                        lim = max(v2, real(q_cons_vf(mix_rho(2))%sf(j, k, l), wp)/rho_floor(2))
+                        if (w2 > lim) dadp = 0._wp
+                        w2 = min(w2, lim)
+                    end if
                     share = w1/(w1 + w2)
                     a = (1._wp - v)*share
-                    dadp = a*(1._wp - share)*(1._wp/(mix_g(2)*s2) - 1._wp/(mix_g(1)*s1)) - share*dvdp
+                    dadp = a*(1._wp - share)*(dadp - dadp_a) - share*dvdp
                     cw(j, k, l, cw_anew) = a
                     da = a - a_n
                     da_lin = -h*div_au + h*a_n*div_u
@@ -2474,7 +2506,8 @@ contains
         real(wp), intent(in) :: x
         real(wp)             :: q
 
-        q = 0.5_wp*(x + sqrt(x*x + 4._wp*p_floor**2))
+        q = 0.5_wp*(abs(x) + sqrt(x*x + 4._wp*p_floor**2))
+        if (x < 0._wp) q = p_floor**2/q  ! without cancellation
 
     end function f_cons_hq
 
